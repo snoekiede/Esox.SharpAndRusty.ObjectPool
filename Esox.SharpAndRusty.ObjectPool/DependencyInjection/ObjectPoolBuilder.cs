@@ -1,8 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Interfaces;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
-using Esox.SharpAndRusty.ObjectPool.Telemetry;
-using Esox.SharpAndRusty.ObjectPool.Warmup;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 

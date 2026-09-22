@@ -81,7 +81,7 @@ public class AsyncValidationTests
         var config = new PoolConfiguration<ValidatableResource>
         {
             ValidateOnReturn = true,
-            AsyncValidationFunction = async obj =>
+            AsyncValidationFunction = async _ =>
             {
                 await Task.Delay(10);
                 validationCalled = true;
@@ -174,12 +174,12 @@ public class AsyncValidationTests
         var config = new PoolConfiguration<ValidatableResource>()
         {
             ValidateOnReturn = true,
-            ValidationFunction = obj =>
+            ValidationFunction = _ =>
             {
                 syncCalled = true;
                 return Unit.Value;
             },
-            AsyncValidationFunction = async obj =>
+            AsyncValidationFunction = async _ =>
             {
                 await Task.Delay(1);
                 asyncCalled = true;
@@ -208,7 +208,7 @@ public class AsyncValidationTests
         var config = new PoolConfiguration<ValidatableResource>
         {
             ValidateOnReturn = true,
-            ValidationFunction = obj =>
+            ValidationFunction = _ =>
             {
                 syncCalled = true;
                 return Unit.Value;

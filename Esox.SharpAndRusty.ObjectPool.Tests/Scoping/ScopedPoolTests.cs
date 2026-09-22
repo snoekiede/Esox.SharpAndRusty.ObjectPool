@@ -297,11 +297,11 @@ public class ScopedPoolTests
     public void ScopedPoolManager_CustomScopeResolver_WorksCorrectly()
     {
         // Arrange
-        var currentScope = PoolScope.FromTenant("tenant1");
+        var currentScope = new[] { PoolScope.FromTenant("tenant1") };
         var config = new ScopedPoolConfiguration
         {
             ResolutionStrategy = ScopeResolutionStrategy.Custom,
-            CustomScopeResolver = () => currentScope
+            CustomScopeResolver = () => currentScope[0]
         };
 
         var manager = new ScopedPoolManager<Car>(
@@ -311,7 +311,7 @@ public class ScopedPoolTests
         // Act
         using var obj1 = manager.GetObject();
 
-        currentScope = PoolScope.FromTenant("tenant2");
+        currentScope[0] = PoolScope.FromTenant("tenant2");
         using var obj2 = manager.GetObject();
 
         // Assert

@@ -487,8 +487,8 @@ public class CircuitBreakerTests
         {
             FailureThreshold = 2,
             SuccessThreshold = 2,
-            OnCircuitOpen = stats => openCalled = true,
-            OnCircuitClose = stats => closeCalled = true
+            OnCircuitOpen = _ => openCalled = true,
+            OnCircuitClose = _ => closeCalled = true
         };
 
         var breaker = new ObjectPool.CircuitBreaker.CircuitBreaker(config);

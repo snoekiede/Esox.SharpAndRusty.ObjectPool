@@ -11,7 +11,6 @@ public static class AsyncOperationsExtensions
         /// <summary>
         /// Configures async validation for returned objects
         /// </summary>
-        /// <typeparam name="T">The type of object in the pool</typeparam>
         /// <param name="asyncValidationFunction">Async function to validate objects when returned to pool</param>
         /// <returns>The builder for method chaining</returns>
         public ObjectPoolBuilder<T> WithAsyncValidation(Func<T, ValueTask<bool>> asyncValidationFunction)
@@ -37,7 +36,6 @@ public static class AsyncOperationsExtensions
         /// <summary>
         /// Enables async disposal for pooled objects (enabled by default)
         /// </summary>
-        /// <typeparam name="T">The type of object in the pool</typeparam>
         /// <param name="enable">Whether to enable async disposal</param>
         /// <returns>The builder for method chaining</returns>
         public ObjectPoolBuilder<T> WithAsyncDisposal(bool enable = true)
@@ -49,7 +47,6 @@ public static class AsyncOperationsExtensions
         /// <summary>
         /// Configures the pool to use async lifecycle hooks
         /// </summary>
-        /// <typeparam name="T">The type of object in the pool</typeparam>
         /// <param name="configureHooks">Action to configure async lifecycle hooks</param>
         /// <returns>The builder for method chaining</returns>
         public ObjectPoolBuilder<T> WithAsyncLifecycleHooks(

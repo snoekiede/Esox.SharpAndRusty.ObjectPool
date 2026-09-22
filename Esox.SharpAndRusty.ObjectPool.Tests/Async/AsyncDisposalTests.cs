@@ -109,7 +109,7 @@ public class AsyncDisposalTests
         var pool = new ObjectPool<AsyncDisposableResource>([resource1, resource2]);
 
         // Get one object (make it active)
-        var pooled = pool.GetObject();
+        pool.GetObject();
 
         // Act
         await pool.DisposeAsync();

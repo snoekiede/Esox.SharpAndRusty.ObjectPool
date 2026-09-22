@@ -266,7 +266,7 @@ public class ObjectPoolHealthCheckTests
         var healthCheckService = provider.GetRequiredService<HealthCheckService>();
 
         // Perform some operations
-        using (var obj = pool.GetObject().Unwrap())
+        using (var _ = pool.GetObject().Unwrap())
         {
             // Use object
         }

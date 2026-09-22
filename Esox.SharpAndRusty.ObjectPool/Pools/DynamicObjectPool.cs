@@ -270,7 +270,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 Configuration.MaxActiveObjects));
         }
 
-        T? result = null;
+        T? result;
         bool found = false;
 
         while (this.AvailableObjects.TryPop(out result))
@@ -326,11 +326,6 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
 
         T? newObject = this._factory.Invoke();
-
-        if (newObject is null)
-        {
-            return Error.New(PoolConstants.Messages.CannotCreateObject);
-        }
 
         _lifecycleHookManager?.ExecuteOnCreate(newObject);
 

@@ -24,7 +24,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        var builder = services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"));
+        var builder = services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"));
 
         Assert.IsType<ObjectPoolBuilder<Car>>(builder);
     }
@@ -34,7 +34,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"));
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"));
 
         var provider = services.BuildServiceProvider();
         var pool = provider.GetService<IObjectPool<Car>>();
@@ -47,7 +47,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"));
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"));
 
         var provider = services.BuildServiceProvider();
         var warmer = provider.GetService<IObjectPoolWarmer<Car>>();
@@ -60,7 +60,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"));
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"));
 
         var provider = services.BuildServiceProvider();
         var pool = provider.GetRequiredService<IObjectPool<Car>>();
@@ -74,7 +74,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"));
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"));
 
         var provider = services.BuildServiceProvider();
         var pool = provider.GetRequiredService<IObjectPool<Car>>();
@@ -92,7 +92,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithMaxSize(100)
             .WithMaxActiveObjects(3)
             .WithDefaultTimeout(TimeSpan.FromSeconds(5));
@@ -116,7 +116,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithMaxSize(10)
             .WithMaxActiveObjects(2);
 
@@ -145,7 +145,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithCircuitBreaker(failureThreshold: 5, openDuration: TimeSpan.FromSeconds(30));
 
         var provider = services.BuildServiceProvider();
@@ -159,12 +159,10 @@ public class FluentDynamicPoolBuilderTests
     [Fact]
     public void FluentChain_WithCircuitBreaker_OpensAfterThreshold()
     {
-        int callCount = 0;
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp =>
+        services.AddDynamicObjectPool<Car>(_ =>
         {
-            callCount++;
             throw new InvalidOperationException("Factory failure");
         })
         .WithMaxSize(20)
@@ -192,7 +190,7 @@ public class FluentDynamicPoolBuilderTests
         var services = new ServiceCollection();
 
         // TTL is stored in _configuration — verify pool still resolves correctly
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithTimeToLive(TimeSpan.FromMinutes(30));
 
         var provider = services.BuildServiceProvider();
@@ -208,7 +206,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithIdleTimeout(TimeSpan.FromMinutes(5));
 
         var provider = services.BuildServiceProvider();
@@ -228,7 +226,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithTelemetry(meterName: "MyApp.Pools", poolName: "car-pool");
 
         var provider = services.BuildServiceProvider();
@@ -242,7 +240,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithTelemetry();
 
         var provider = services.BuildServiceProvider();
@@ -256,14 +254,14 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithTelemetry(meterName: "MyApp.Pools");
 
         var provider = services.BuildServiceProvider();
-        var meter = provider.GetRequiredService<ObjectPoolMeter<Car>>();
+        provider.GetRequiredService<ObjectPoolMeter<Car>>();
 
         // ObjectPoolMeter<T> implements IDisposable; disposing the provider should not throw
-        var ex = Record.Exception(() => provider.Dispose());
+        var ex = Record.Exception(provider.Dispose);
         Assert.Null(ex);
     }
 
@@ -276,7 +274,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Test", "Model"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Test", "Model"))
             .WithMaxSize(100)
             .WithAutoWarmupPercentage(50);
 
@@ -300,7 +298,7 @@ public class FluentDynamicPoolBuilderTests
         var services = new ServiceCollection();
 
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+            services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
                 .WithAutoWarmupPercentage(150));
     }
 
@@ -313,7 +311,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithMaxSize(100)
             .WithMaxActiveObjects(50)
             .WithDefaultTimeout(TimeSpan.FromSeconds(5))
@@ -346,7 +344,7 @@ public class FluentDynamicPoolBuilderTests
     {
         var services = new ServiceCollection();
 
-        services.AddDynamicObjectPool<Car>(sp => new Car("Ford", "Focus"))
+        services.AddDynamicObjectPool<Car>(_ => new Car("Ford", "Focus"))
             .WithMaxSize(100)
             .WithMaxActiveObjects(50)
             .WithDefaultTimeout(TimeSpan.FromSeconds(5))
@@ -375,7 +373,7 @@ public class FluentDynamicPoolBuilderTests
 
         // Old overload: returns IServiceCollection, not ObjectPoolBuilder<T>
         IServiceCollection result = services.AddDynamicObjectPool<Car>(
-            sp => new Car("Ford", "Focus"),
+            _ => new Car("Ford", "Focus"),
             config => config.MaxPoolSize = 50);
 
         Assert.Same(services, result);

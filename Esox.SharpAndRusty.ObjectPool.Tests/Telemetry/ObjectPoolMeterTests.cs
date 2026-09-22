@@ -209,15 +209,13 @@ public class ObjectPoolMeterTests
         var pool = provider.GetRequiredService<Interfaces.IObjectPool<Car>>();
 
         var measurements = new List<string>();
-        using var meterListener = new MeterListener
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
         {
-            InstrumentPublished = (instrument, listener) =>
+            if (instrument.Meter.Name == "EsoxSolutions.ObjectPool")
             {
-                if (instrument.Meter.Name == "EsoxSolutions.ObjectPool")
-                {
-                    listener.EnableMeasurementEvents(instrument);
-                    measurements.Add($"Published: {instrument.Name}");
-                }
+                listener.EnableMeasurementEvents(instrument);
+                measurements.Add($"Published: {instrument.Name}");
             }
         };
 

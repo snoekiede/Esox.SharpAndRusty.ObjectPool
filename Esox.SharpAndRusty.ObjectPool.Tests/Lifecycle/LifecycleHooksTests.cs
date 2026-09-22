@@ -46,7 +46,7 @@ public class LifecycleHooksTests
 
         var hooks = new LifecycleHooks<Car>
         {
-            OnAcquire = obj => { acquireCalled = true; acquireCount++; }
+            OnAcquire = _ => { acquireCalled = true; acquireCount++; }
         };
 
         var config = new PoolConfiguration<Car> { LifecycleHooks = hooks };

@@ -60,7 +60,7 @@ public class EvictionTests
         await pool.WarmUpAsync(3);
 
         // Get and return an object to mark it as accessed
-        using (var obj = pool.GetObject().Unwrap())
+        using (var _ = pool.GetObject().Unwrap())
         {
             // Object is now accessed
         }
@@ -146,7 +146,7 @@ public class EvictionTests
             EvictionConfiguration = new EvictionConfiguration
             {
                 Policy = EvictionPolicy.TimeToLive,
-                CustomEvictionPredicate = (obj, metadata) =>
+                CustomEvictionPredicate = (_, metadata) =>
                 {
                     callCount++;
                     return metadata.AccessCount > 2;

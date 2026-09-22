@@ -68,16 +68,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
         this.ActiveObjects = new ConcurrentDictionary<T, byte>();
-        this.AvailableObjects = new ConcurrentStack<T>(initialObjects);
+        IEnumerable<T> collection = initialObjects.ToList();
+        this.AvailableObjects = new ConcurrentStack<T>(collection);
 
-        if (initialObjects.Count() > this.Configuration.MaxPoolSize)
+        if (collection.Count() > this.Configuration.MaxPoolSize)
         {
             throw new ArgumentException(string.Format(PoolConstants.Messages.InitialObjectsExceedMaxFormat,
-                initialObjects.Count(), this.Configuration.MaxPoolSize));
+                collection.Count(), this.Configuration.MaxPoolSize));
         }
 
         logger?.LogInformation(PoolConstants.Messages.ObjectpoolCreatedWithInitialcountObjectsMaxpoolsizeMaxactive,
-            initialObjects.Count(), this.Configuration.MaxPoolSize, this.Configuration.MaxActiveObjects);
+            collection.Count(), this.Configuration.MaxPoolSize, this.Configuration.MaxActiveObjects);
     }
 
     /// <summary>

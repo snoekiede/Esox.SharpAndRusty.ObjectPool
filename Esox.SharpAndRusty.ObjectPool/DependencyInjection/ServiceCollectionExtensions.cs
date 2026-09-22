@@ -93,7 +93,7 @@ public static class ServiceCollectionExtensions
         /// </summary>
         /// <typeparam name="T">The type of object to pool</typeparam>
         /// <param name="factory">Factory method that uses IServiceProvider for dependencies</param>
-        /// <param name="configure">Optional configuration action</param>
+        /// <param name="configure">Configuration action</param>
         /// <returns>The service collection for chaining</returns>
         /// <example>
         /// <code>
@@ -103,7 +103,7 @@ public static class ServiceCollectionExtensions
         /// </code>
         /// </example>
         public IServiceCollection AddDynamicObjectPool<T>(Func<IServiceProvider, T> factory,
-            Action<PoolConfiguration<T>>? configure = null) where T : class
+            Action<PoolConfiguration<T>>? configure) where T : class
         {
             ArgumentNullException.ThrowIfNull(services);
             ArgumentNullException.ThrowIfNull(factory);
