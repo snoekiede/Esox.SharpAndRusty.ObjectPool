@@ -46,6 +46,16 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
+    /// Maps each active object to the unique lease identity of its current checkout.
+    /// </summary>
+    private readonly ConcurrentDictionary<T, long> _activeLeases = new();
+
+    /// <summary>
+    /// Monotonically increasing counter for generating unique lease identities.
+    /// </summary>
+    private long _nextLeaseId;
+
+    /// <summary>
     /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
     /// </summary>
     private int _activeCount;
@@ -135,6 +145,35 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         Interlocked.Decrement(ref _availableCount);
     }
 
+    private bool TryRegisterActiveLease(T item, out long leaseId)
+    {
+        leaseId = Interlocked.Increment(ref _nextLeaseId);
+        if (!_activeLeases.TryAdd(item, leaseId))
+        {
+            leaseId = 0;
+            return false;
+        }
+
+        this.ActiveObjects.TryAdd(item, 0);
+        return true;
+    }
+
+    private bool TryRemoveActiveLease(T item, long expectedLeaseId)
+    {
+        if (expectedLeaseId == 0)
+        {
+            return false;
+        }
+
+        if (!_activeLeases.TryRemove(new KeyValuePair<T, long>(item, expectedLeaseId)))
+        {
+            return false;
+        }
+
+        this.ActiveObjects.TryRemove(item, out _);
+        return true;
+    }
+
     /// <summary>
     /// Gets the number of available objects in the pool
     /// </summary>
@@ -184,7 +223,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             ReleaseAvailableSlot();
 
-            if (this.ActiveObjects.TryAdd(result, 0))
+            long leaseId = 0;
+            if (TryRegisterActiveLease(result, out leaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -198,7 +238,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
                 activeCount, AvailableObjects.Count);
 
-            return new PoolModel<T>(result, this);
+            return new PoolModel<T>(result, this, leaseId);
         }
         finally
         {
@@ -243,7 +283,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             ReleaseAvailableSlot();
 
-            if (this.ActiveObjects.TryAdd(result, 0))
+            long leaseId = 0;
+            if (TryRegisterActiveLease(result, out leaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -254,7 +295,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
 
-            poolModel = new PoolModel<T>(result, this);
+            poolModel = new PoolModel<T>(result, this, leaseId);
             Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedSuccessfullyActiveAvailable,
                 activeCount, AvailableObjects.Count);
             return Unit.Value;
@@ -278,10 +319,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             return Error.New("Object has been disposed");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
@@ -346,10 +385,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             return Error.New("Object has been disposed");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
@@ -515,7 +552,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             ReleaseAvailableSlot();
 
             // Add to active objects and return
-            if (this.ActiveObjects.TryAdd(foundObject, 0))
+            long leaseId = 0;
+            if (TryRegisterActiveLease(foundObject, out leaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -529,7 +567,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable,
                 activeCount, AvailableObjects.Count);
 
-            return new PoolModel<T>(foundObject, this);
+            return new PoolModel<T>(foundObject, this, leaseId);
         }
         finally
         {
@@ -618,7 +656,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             ReleaseAvailableSlot();
 
             // Add to active objects and return
-            if (this.ActiveObjects.TryAdd(foundObject!, 0))
+            long leaseId = 0;
+            if (TryRegisterActiveLease(foundObject!, out leaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -630,7 +669,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
 
-            poolModel = new PoolModel<T>(foundObject!, this);
+            poolModel = new PoolModel<T>(foundObject!, this, leaseId);
             Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable,
                 activeCount, AvailableObjects.Count);
             return ExtendedResult<Unit,Error>.Ok(Unit.Value);
@@ -1008,6 +1047,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             AvailableObjects.Clear();
             ActiveObjects.Clear();
+            _activeLeases.Clear();
             Volatile.Write(ref _availableCount, 0);
             Volatile.Write(ref _activeCount, 0);
 

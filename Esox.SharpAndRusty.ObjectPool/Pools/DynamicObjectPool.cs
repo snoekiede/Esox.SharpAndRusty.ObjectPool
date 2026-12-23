@@ -343,7 +343,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
                 _lifecycleHookManager?.ExecuteOnAcquire(result);
 
-                if (this.ActiveObjects.TryAdd(result, 0))
+                long leaseId = 0;
+                if (TryRegisterActiveLease(result, out leaseId))
                 {
                     activeSlotCommitted = true;
                 }
@@ -353,7 +354,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 statistics.CurrentActiveObjects = activeCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 statistics.UpdatePeakIfHigher(activeCount);
-                return new PoolModel<T>(result, this);
+                return new PoolModel<T>(result, this, leaseId);
             }
 
             if (this._factory is null)
@@ -375,7 +376,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             _lifecycleHookManager?.ExecuteOnAcquire(newObject);
 
             // Add directly to active objects without pushing to available first
-            if (this.ActiveObjects.TryAdd(newObject, 0))
+            long newLeaseId = 0;
+            if (TryRegisterActiveLease(newObject, out newLeaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -389,7 +391,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             Logger?.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}",
                 newActiveCount, AvailableObjects.Count);
 
-            return new PoolModel<T>(newObject, this);
+            return new PoolModel<T>(newObject, this, newLeaseId);
         }
         finally
         {
@@ -418,9 +420,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             return Error.New("Object has been disposed");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
@@ -494,9 +495,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             return Error.New("Object has been disposed");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);

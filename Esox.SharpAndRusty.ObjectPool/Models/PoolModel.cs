@@ -11,7 +11,11 @@ public sealed class PoolModel<T> : IDisposable
 
     private readonly IObjectPool<T> _pool;
 
+    private readonly long _leaseId;
+
     private int _returnGuard;
+
+    private int _disposeGuard;
 
     private int _disposed;
 
@@ -20,13 +24,47 @@ public sealed class PoolModel<T> : IDisposable
     /// </summary>
     /// <param name="value">The value to be wrapped</param>
     /// <param name="pool">The object pool to which this PoolModel belongs</param>
-    public PoolModel(T value, IObjectPool<T> pool)
+    public PoolModel(T value, IObjectPool<T> pool) : this(value, pool, 0)
+    {
+    }
+
+    /// <summary>
+    /// Internal constructor assigning a unique lease identity for pool-issued acquisitions.
+    /// </summary>
+    internal PoolModel(T value, IObjectPool<T> pool, long leaseId)
     {
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(pool);
 
         this._value = value;
         this._pool = pool;
+        this._leaseId = leaseId;
+    }
+
+    /// <summary>
+    /// Atomically claims this lease for return to <paramref name="pool"/>.
+    /// Succeeds at most once across explicit sync return, async return, and <see cref="Dispose"/>.
+    /// </summary>
+    internal bool TryClaimForReturn(IObjectPool<T> pool, out T value, out long leaseId)
+    {
+        if (!ReferenceEquals(_pool, pool))
+        {
+            value = default!;
+            leaseId = 0;
+            return false;
+        }
+
+        if (Interlocked.CompareExchange(ref _returnGuard, 1, 0) != 0)
+        {
+            value = default!;
+            leaseId = 0;
+            return false;
+        }
+
+        value = _value;
+        leaseId = _leaseId;
+        Volatile.Write(ref _disposed, 1);
+        return true;
     }
 
     /// <summary>
@@ -41,17 +79,26 @@ public sealed class PoolModel<T> : IDisposable
     }
 
     /// <summary>
-    /// Returns the poolmodel to the pool. Thread-safe: exactly one caller will perform the return.
+    /// Returns the poolmodel to the pool. Thread-safe: participates in the same atomic return guard
+    /// as explicit <see cref="IObjectPool{T}.ReturnObject"/> and <see cref="IObjectPool{T}.ReturnObjectAsync"/> calls.
     /// </summary>
     public void Dispose()
     {
-        // Only the thread that flips _returnGuard from 0→1 performs the actual return.
-        // _disposed is set to 1 afterwards so that Unwrap() prevents further use.
-        if (Interlocked.CompareExchange(ref _returnGuard, 1, 0) == 0)
+        if (Interlocked.CompareExchange(ref _disposeGuard, 1, 0) != 0)
         {
-            this._pool.ReturnObject(this); // Unwrap() is safe here: _disposed is still 0
-            Volatile.Write(ref _disposed, 1);
+            return;
         }
+
+        // If already claimed by an explicit ReturnObject / ReturnObjectAsync call, do not touch the pool.
+        if (Volatile.Read(ref _returnGuard) != 0)
+        {
+            Volatile.Write(ref _disposed, 1);
+            return;
+        }
+
+        _ = this._pool.ReturnObject(this);
+        Interlocked.Exchange(ref _returnGuard, 1);
+        Volatile.Write(ref _disposed, 1);
     }
 
 }

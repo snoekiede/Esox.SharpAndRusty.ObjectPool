@@ -45,6 +45,16 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
+    /// Maps each active object to the unique lease identity of its current checkout.
+    /// </summary>
+    private readonly ConcurrentDictionary<T, long> _activeLeases = new();
+
+    /// <summary>
+    /// Monotonically increasing counter for generating unique lease identities.
+    /// </summary>
+    private long _nextLeaseId;
+
+    /// <summary>
     /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
     /// </summary>
     private int _activeCount;
@@ -147,6 +157,41 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Registers an acquired object with a unique lease identity.
+    /// </summary>
+    protected bool TryRegisterActiveLease(T item, out long leaseId)
+    {
+        leaseId = Interlocked.Increment(ref _nextLeaseId);
+        if (!_activeLeases.TryAdd(item, leaseId))
+        {
+            leaseId = 0;
+            return false;
+        }
+
+        this.ActiveObjects.TryAdd(item, 0);
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically removes an active object only if its current lease matches <paramref name="expectedLeaseId"/>.
+    /// </summary>
+    protected bool TryRemoveActiveLease(T item, long expectedLeaseId)
+    {
+        if (expectedLeaseId == 0)
+        {
+            return false;
+        }
+
+        if (!_activeLeases.TryRemove(new KeyValuePair<T, long>(item, expectedLeaseId)))
+        {
+            return false;
+        }
+
+        this.ActiveObjects.TryRemove(item, out _);
+        return true;
+    }
+
+    /// <summary>
     /// Signals one waiting asynchronous caller that an object or active slot has become available.
     /// </summary>
     protected void SignalAvailability()
@@ -194,7 +239,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             ReleaseAvailableSlot();
 
-            if (this.ActiveObjects.TryAdd(result, 0))
+            long leaseId = 0;
+            if (TryRegisterActiveLease(result, out leaseId))
             {
                 activeSlotCommitted = true;
             }
@@ -208,7 +254,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
                 activeCount, AvailableObjects.Count);
 
-            return new PoolModel<T>(result, this);
+            return new PoolModel<T>(result, this, leaseId);
         }
         finally
         {
@@ -232,10 +278,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return Error.New("ObjectPool has been disposed.");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
@@ -299,10 +343,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return Error.New("Object is disposed");
         }
 
-        var unwrapped = obj.Unwrap();
-
-        // Use TryRemove directly to avoid ContainsKey + TryRemove TOCTOU race.
-        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
+            !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
@@ -676,6 +718,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         AvailableObjects.Clear();
         ActiveObjects.Clear();
+        _activeLeases.Clear();
         Volatile.Write(ref _availableCount, 0);
         Volatile.Write(ref _activeCount, 0);
 
@@ -743,6 +786,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             AvailableObjects.Clear();
             ActiveObjects.Clear();
+            _activeLeases.Clear();
             Volatile.Write(ref _availableCount, 0);
             Volatile.Write(ref _activeCount, 0);
 
