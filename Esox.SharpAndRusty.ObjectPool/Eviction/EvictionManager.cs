@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using Esox.SharpAndRusty.ObjectPool.Pools;
+using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 
@@ -26,7 +27,9 @@ public class EvictionManager<T> : IDisposable where T : notnull
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _logger = logger;
-        _metadata = new ConcurrentDictionary<T, ObjectMetadata>();
+        _metadata = !typeof(T).IsValueType
+            ? new ConcurrentDictionary<T, ObjectMetadata>(ReferenceEqualityComparer<T>.Instance)
+            : new ConcurrentDictionary<T, ObjectMetadata>();
 
         if (_configuration.EnableBackgroundEviction && _configuration.Policy != EvictionPolicy.None)
         {
@@ -158,6 +161,11 @@ public class EvictionManager<T> : IDisposable where T : notnull
     /// <returns>Number of objects evicted</returns>
     public int RunEviction(IEnumerable<T> objects, Func<T, bool> tryRemoveFunc)
     {
+        return RunEviction(objects, tryRemoveFunc, disposeInManager: true);
+    }
+
+    internal int RunEviction(IEnumerable<T> objects, Func<T, bool> tryRemoveFunc, bool disposeInManager)
+    {
         ArgumentNullException.ThrowIfNull(tryRemoveFunc);
         if (_configuration.Policy == EvictionPolicy.None) return 0;
 
@@ -205,8 +213,8 @@ public class EvictionManager<T> : IDisposable where T : notnull
                 idleExpired,
                 customEviction);
 
-            // Dispose only after ownership has been successfully claimed
-            if (_configuration.DisposeEvictedObjects && obj is IDisposable disposable)
+            // Dispose only after ownership has been successfully claimed (unless caller already retired it)
+            if (disposeInManager && _configuration.DisposeEvictedObjects && obj is IDisposable disposable)
             {
                 try
                 {

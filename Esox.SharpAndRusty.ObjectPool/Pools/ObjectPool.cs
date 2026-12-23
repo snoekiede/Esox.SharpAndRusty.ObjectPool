@@ -3,6 +3,7 @@ using Esox.SharpAndRusty.ObjectPool.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using Esox.SharpAndRusty.ObjectPool.Constants;
+using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Metrics;
 using Esox.SharpAndRusty.Types;
 
@@ -45,9 +46,15 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
-    /// Maps each active object to the unique lease identity of its current checkout.
+    /// Maps each unique active lease identity to its checked-out object.
+    /// Keying by lease ID guarantees distinct checkouts never collide even when T uses value equality (e.g. records or structs).
     /// </summary>
-    private readonly ConcurrentDictionary<T, long> _activeLeases = new();
+    private readonly ConcurrentDictionary<long, T> _activeLeases = new();
+
+    /// <summary>
+    /// Gets the current number of active leases in the pool.
+    /// </summary>
+    protected int ActiveLeaseCount => _activeLeases.Count;
 
     /// <summary>
     /// Monotonically increasing counter for generating unique lease identities.
@@ -87,7 +94,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
-        this.ActiveObjects = new ConcurrentDictionary<T, byte>();
+        this.ActiveObjects = !typeof(T).IsValueType
+            ? new ConcurrentDictionary<T, byte>(ReferenceEqualityComparer<T>.Instance)
+            : new ConcurrentDictionary<T, byte>();
         var collection = initialObjects.ToList();
         if (collection.Count > this.Configuration.MaxPoolSize)
         {
@@ -162,7 +171,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     protected bool TryRegisterActiveLease(T item, out long leaseId)
     {
         leaseId = Interlocked.Increment(ref _nextLeaseId);
-        if (!_activeLeases.TryAdd(item, leaseId))
+        if (!_activeLeases.TryAdd(leaseId, item))
         {
             leaseId = 0;
             return false;
@@ -173,7 +182,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Atomically removes an active object only if its current lease matches <paramref name="expectedLeaseId"/>.
+    /// Atomically removes an active object only if its unique <paramref name="expectedLeaseId"/> is currently active.
     /// </summary>
     protected bool TryRemoveActiveLease(T item, long expectedLeaseId)
     {
@@ -182,12 +191,16 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return false;
         }
 
-        if (!_activeLeases.TryRemove(new KeyValuePair<T, long>(item, expectedLeaseId)))
+        if (!_activeLeases.TryRemove(expectedLeaseId, out _))
         {
             return false;
         }
 
-        this.ActiveObjects.TryRemove(item, out _);
+        if (!typeof(T).IsValueType || !_activeLeases.Values.Contains(item))
+        {
+            this.ActiveObjects.TryRemove(item, out _);
+        }
+
         return true;
     }
 
@@ -239,14 +252,13 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             ReleaseAvailableSlot();
 
-            long leaseId = 0;
-            if (TryRegisterActiveLease(result, out leaseId))
+            if (TryRegisterActiveLease(result, out var leaseId))
             {
                 activeSlotCommitted = true;
             }
 
             statistics.IncrementRetrieved();
-            var activeCount = this.ActiveObjects.Count;
+            var activeCount = ActiveLeaseCount;
             statistics.CurrentActiveObjects = activeCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
@@ -301,9 +313,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                RetireObject(unwrapped, ObjectRetirementReason.ValidationFailed);
                 SignalAvailability();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
@@ -313,9 +326,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            RetireObject(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded);
             SignalAvailability();
             statistics.IncrementReturned();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return Error.New(PoolConstants.Messages.PoolAtMaxSize);
         }
@@ -324,7 +338,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         SignalAvailability();
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+        statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
@@ -369,16 +383,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
                 SignalAvailability();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-
-                // Dispose invalid object if configured
-                if (Configuration.UseAsyncDisposal)
-                {
-                    await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
-                }
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
         }
@@ -396,9 +405,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
                 SignalAvailability();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
@@ -408,9 +418,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
             SignalAvailability();
             statistics.IncrementReturned();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return Error.New(PoolConstants.Messages.PoolAtMaxSize);
         }
@@ -419,7 +430,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         SignalAvailability();
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+        statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
@@ -439,7 +450,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         get
         {
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return statistics;
         }
@@ -456,7 +467,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             var utilizationPct = UtilizationPercentage;
             var hasAvailableObjects = AvailableObjects.Count > 0;
-            var notOverCapacity = ActiveObjects.Count < Configuration.MaxActiveObjects;
+            var notOverCapacity = ActiveLeaseCount < Configuration.MaxActiveObjects;
 
             return hasAvailableObjects && notOverCapacity && utilizationPct < PoolConstants.Thresholds.CriticalUtilizationThreshold;
         }
@@ -472,7 +483,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             var totalCapacity = Math.Min(Configuration.MaxActiveObjects, Configuration.MaxPoolSize);
             if (totalCapacity == int.MaxValue) return 0.0; // Unlimited capacity
 
-            return (double)ActiveObjects.Count / totalCapacity * 100.0;
+            return (double)ActiveLeaseCount / totalCapacity * 100.0;
         }
     }
 
@@ -491,7 +502,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                     [PoolConstants.Diagnostics.TotalReturned] = statistics.TotalObjectsReturned,
                     [PoolConstants.Diagnostics.PeakActive] = statistics.PeakActiveObjects,
                     [PoolConstants.Diagnostics.PoolEmptyEvents] = statistics.PoolEmptyCount,
-                    [PoolConstants.Diagnostics.CurrentActive] = ActiveObjects.Count,
+                    [PoolConstants.Diagnostics.CurrentActive] = ActiveLeaseCount,
                     [PoolConstants.Diagnostics.CurrentAvailable] = AvailableObjects.Count
                 }
         };
@@ -617,7 +628,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             [PoolConstants.Metrics.RetrievedTotal] = statistics.TotalObjectsRetrieved,
             [PoolConstants.Metrics.ReturnedTotal] = statistics.TotalObjectsReturned,
-            [PoolConstants.Metrics.ActiveCurrent] = ActiveObjects.Count,
+            [PoolConstants.Metrics.ActiveCurrent] = ActiveLeaseCount,
             [PoolConstants.Metrics.AvailableCurrent] = AvailableObjects.Count,
             [PoolConstants.Metrics.ActivePeak] = statistics.PeakActiveObjects,
             [PoolConstants.Metrics.EmptyEventsTotal] = statistics.PoolEmptyCount,
@@ -656,7 +667,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     public void ResetMetrics()
     {
         Logger?.LogInformation(PoolConstants.Messages.ResettingMetrics);
-        statistics.Reset(ActiveObjects.Count, AvailableObjects.Count);
+        statistics.Reset(ActiveLeaseCount, AvailableObjects.Count);
     }
 
     private static string GetMetricDescription(string metricKey)
@@ -707,13 +718,13 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         // Dispose available objects
         foreach (var obj in AvailableObjects)
         {
-            await DisposeObjectAsync(obj).ConfigureAwait(false);
+            await RetireObjectAsync(obj, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
         }
 
         // Dispose active objects
-        foreach (var obj in ActiveObjects.Keys)
+        foreach (var obj in _activeLeases.Values)
         {
-            await DisposeObjectAsync(obj).ConfigureAwait(false);
+            await RetireObjectAsync(obj, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
         }
 
         AvailableObjects.Clear();
@@ -728,25 +739,35 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Synchronously retires an object via the centralized retirement pipeline.
+    /// </summary>
+    internal virtual void RetireObject(T obj, ObjectRetirementReason reason)
+    {
+        ObjectRetirement.Retire(obj, reason, logger: Logger);
+    }
+
+    /// <summary>
+    /// Asynchronously retires an object via the centralized retirement pipeline.
+    /// </summary>
+    internal virtual ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
+    {
+        return ObjectRetirement.RetireAsync(
+            obj,
+            reason,
+            useAsyncDisposal: Configuration.UseAsyncDisposal,
+            logger: Logger);
+    }
+
+    /// <summary>
     /// Helper method to dispose an object, preferring async disposal if available
     /// </summary>
-    protected virtual async ValueTask DisposeObjectAsync(T obj)
+    protected virtual ValueTask DisposeObjectAsync(T obj)
     {
-        try
-        {
-            if (obj is IAsyncDisposable asyncDisposable)
-            {
-                await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-            }
-            else if (obj is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException)
-        {
-            Logger?.LogWarning(ex, "Error disposing object of type {Type}", typeof(T).Name);
-        }
+        return ObjectRetirement.RetireAsync(
+            obj,
+            ObjectRetirementReason.PoolShutdown,
+            useAsyncDisposal: Configuration.UseAsyncDisposal,
+            logger: Logger);
     }
 
     /// <summary>
@@ -770,18 +791,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             foreach (var obj in AvailableObjects)
             {
-                if (obj is IDisposable disposableObj)
-                {
-                    disposableObj.Dispose();
-                }
+                RetireObject(obj, ObjectRetirementReason.PoolShutdown);
             }
 
-            foreach (var obj in ActiveObjects.Keys)
+            foreach (var obj in _activeLeases.Values)
             {
-                if (obj is IDisposable disposableObj)
-                {
-                    disposableObj.Dispose();
-                }
+                RetireObject(obj, ObjectRetirementReason.PoolShutdown);
             }
 
             AvailableObjects.Clear();

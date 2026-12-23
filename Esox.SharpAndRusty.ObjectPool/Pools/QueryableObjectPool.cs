@@ -1,5 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Constants;
 using Esox.SharpAndRusty.ObjectPool.Interfaces;
+using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Metrics;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.Types;
@@ -46,9 +47,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
-    /// Maps each active object to the unique lease identity of its current checkout.
+    /// Maps each unique active lease identity to its checked-out object.
+    /// Keying by lease ID guarantees distinct checkouts never collide even when T uses value equality (e.g. records or structs).
     /// </summary>
-    private readonly ConcurrentDictionary<T, long> _activeLeases = new();
+    private readonly ConcurrentDictionary<long, T> _activeLeases = new();
 
     /// <summary>
     /// Monotonically increasing counter for generating unique lease identities.
@@ -88,7 +90,9 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     {
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
-        this.ActiveObjects = new ConcurrentDictionary<T, byte>();
+        this.ActiveObjects = !typeof(T).IsValueType
+            ? new ConcurrentDictionary<T, byte>(ReferenceEqualityComparer<T>.Instance)
+            : new ConcurrentDictionary<T, byte>();
         if (initialObjects.Count > this.Configuration.MaxPoolSize)
         {
             throw new ArgumentException(string.Format(PoolConstants.Messages.InitialObjectsExceedMaxFormat,
@@ -148,7 +152,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     private bool TryRegisterActiveLease(T item, out long leaseId)
     {
         leaseId = Interlocked.Increment(ref _nextLeaseId);
-        if (!_activeLeases.TryAdd(item, leaseId))
+        if (!_activeLeases.TryAdd(leaseId, item))
         {
             leaseId = 0;
             return false;
@@ -165,12 +169,16 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             return false;
         }
 
-        if (!_activeLeases.TryRemove(new KeyValuePair<T, long>(item, expectedLeaseId)))
+        if (!_activeLeases.TryRemove(expectedLeaseId, out _))
         {
             return false;
         }
 
-        this.ActiveObjects.TryRemove(item, out _);
+        if (!typeof(T).IsValueType || !_activeLeases.Values.Contains(item))
+        {
+            this.ActiveObjects.TryRemove(item, out _);
+        }
+
         return true;
     }
 
@@ -186,7 +194,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     {
         get
         {
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = _activeLeases.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return statistics;
         }
@@ -230,7 +238,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             }
 
             statistics.IncrementRetrieved();
-            var activeCount = this.ActiveObjects.Count;
+            var activeCount = _activeLeases.Count;
             statistics.CurrentActiveObjects = activeCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
@@ -290,7 +298,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             }
 
             statistics.IncrementRetrieved();
-            var activeCount = this.ActiveObjects.Count;
+            var activeCount = _activeLeases.Count;
             statistics.CurrentActiveObjects = activeCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
@@ -342,9 +350,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                ObjectRetirement.Retire(unwrapped, ObjectRetirementReason.ValidationFailed, logger: Logger);
                 _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = _activeLeases.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
@@ -354,9 +363,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            ObjectRetirement.Retire(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded, logger: Logger);
             _availabilityWaiters.SignalAll();
             statistics.IncrementReturned();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = _activeLeases.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return Error.New(PoolConstants.Messages.PoolAtMaxSize);
         }
@@ -365,7 +375,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         _availabilityWaiters.SignalAll();
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+        statistics.CurrentActiveObjects = _activeLeases.Count;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
@@ -408,9 +418,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                await ObjectRetirement.RetireAsync(unwrapped, ObjectRetirementReason.ValidationFailed, useAsyncDisposal: Configuration.UseAsyncDisposal, logger: Logger).ConfigureAwait(false);
                 _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = _activeLeases.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
@@ -429,9 +440,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                await ObjectRetirement.RetireAsync(unwrapped, ObjectRetirementReason.ValidationFailed, useAsyncDisposal: Configuration.UseAsyncDisposal, logger: Logger).ConfigureAwait(false);
                 _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
-                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = _activeLeases.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
                 return Error.New(PoolConstants.Messages.ValidationFailed);
             }
@@ -441,9 +453,10 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            await ObjectRetirement.RetireAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded, useAsyncDisposal: Configuration.UseAsyncDisposal, logger: Logger).ConfigureAwait(false);
             _availabilityWaiters.SignalAll();
             statistics.IncrementReturned();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = _activeLeases.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             return Error.New(PoolConstants.Messages.PoolAtMaxSize);
         }
@@ -452,7 +465,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         _availabilityWaiters.SignalAll();
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+        statistics.CurrentActiveObjects = _activeLeases.Count;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
@@ -559,7 +572,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             }
 
             statistics.IncrementRetrieved();
-            var activeCount = this.ActiveObjects.Count;
+            var activeCount = _activeLeases.Count;
             statistics.CurrentActiveObjects = activeCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
@@ -664,7 +677,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             // Update statistics atomically
             statistics.IncrementRetrieved();
-            var activeCount = this.ActiveObjects.Count;
+            var activeCount = _activeLeases.Count;
             statistics.CurrentActiveObjects = activeCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
             statistics.UpdatePeakIfHigher(activeCount);
@@ -851,7 +864,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         {
             var utilizationPct = UtilizationPercentage;
             var hasAvailableObjects = AvailableObjects.Count > 0;
-            var notOverCapacity = ActiveObjects.Count < Configuration.MaxActiveObjects;
+            var notOverCapacity = _activeLeases.Count < Configuration.MaxActiveObjects;
 
             return hasAvailableObjects && notOverCapacity && utilizationPct < PoolConstants.Thresholds.CriticalUtilizationThreshold;
         }
@@ -867,7 +880,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             var totalCapacity = Math.Min(Configuration.MaxActiveObjects, Configuration.MaxPoolSize);
             if (totalCapacity == int.MaxValue) return 0.0; // Unlimited capacity
 
-            return (double)ActiveObjects.Count / totalCapacity * 100.0;
+            return (double)_activeLeases.Count / totalCapacity * 100.0;
         }
     }
 
@@ -886,7 +899,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
                     [PoolConstants.Diagnostics.TotalReturned] = statistics.TotalObjectsReturned,
                     [PoolConstants.Diagnostics.PeakActive] = statistics.PeakActiveObjects,
                     [PoolConstants.Diagnostics.PoolEmptyEvents] = statistics.PoolEmptyCount,
-                    [PoolConstants.Diagnostics.CurrentActive] = ActiveObjects.Count,
+                    [PoolConstants.Diagnostics.CurrentActive] = _activeLeases.Count,
                     [PoolConstants.Diagnostics.CurrentAvailable] = AvailableObjects.Count
                 }
         };
@@ -926,7 +939,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         {
             [PoolConstants.Metrics.RetrievedTotal] = statistics.TotalObjectsRetrieved,
             [PoolConstants.Metrics.ReturnedTotal] = statistics.TotalObjectsReturned,
-            [PoolConstants.Metrics.ActiveCurrent] = ActiveObjects.Count,
+            [PoolConstants.Metrics.ActiveCurrent] = _activeLeases.Count,
             [PoolConstants.Metrics.AvailableCurrent] = AvailableObjects.Count,
             [PoolConstants.Metrics.ActivePeak] = statistics.PeakActiveObjects,
             [PoolConstants.Metrics.EmptyEventsTotal] = statistics.PoolEmptyCount,
@@ -967,7 +980,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     public void ResetMetrics()
     {
         Logger?.LogInformation(PoolConstants.Messages.ResettingMetrics);
-        statistics.Reset(ActiveObjects.Count, AvailableObjects.Count);
+        statistics.Reset(_activeLeases.Count, AvailableObjects.Count);
     }
 
     /// <summary>
@@ -1031,18 +1044,12 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             foreach (var obj in AvailableObjects)
             {
-                if (obj is IDisposable disposableObj)
-                {
-                    disposableObj.Dispose();
-                }
+                ObjectRetirement.Retire(obj, ObjectRetirementReason.PoolShutdown, logger: Logger);
             }
 
-            foreach (var obj in ActiveObjects.Keys)
+            foreach (var obj in _activeLeases.Values)
             {
-                if (obj is IDisposable disposableObj)
-                {
-                    disposableObj.Dispose();
-                }
+                ObjectRetirement.Retire(obj, ObjectRetirementReason.PoolShutdown, logger: Logger);
             }
 
             AvailableObjects.Clear();

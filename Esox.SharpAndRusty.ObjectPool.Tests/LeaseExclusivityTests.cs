@@ -1,4 +1,5 @@
 using Esox.SharpAndRusty.Extensions;
+using Esox.SharpAndRusty.ObjectPool.Eviction;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
 
@@ -198,5 +199,143 @@ public class LeaseExclusivityTests
             Assert.Equal(1, pool.AvailableObjectCount);
             Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
         }
+    }
+
+    private sealed record PooledResource(int Id);
+
+    private sealed record DisposablePooledResource(int Id) : IDisposable
+    {
+        public bool IsDisposed { get; private set; }
+        public void Dispose() => IsDisposed = true;
+    }
+
+    [Fact]
+    public void ValueEqualRecordInstances_TrackedIndependently_AcrossAllPoolTypes()
+    {
+        // ObjectPool
+        var r1 = new PooledResource(1);
+        var r2 = new PooledResource(1);
+        Assert.Equal(r1, r2);
+        Assert.NotSame(r1, r2);
+
+        using (var pool = new ObjectPool<PooledResource>([r1, r2], new PoolConfiguration<PooledResource> { MaxActiveObjects = 2 }))
+        {
+            var lease1 = pool.GetObject().Unwrap();
+            var lease2 = pool.GetObject().Unwrap();
+
+            Assert.Equal(2, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(0, pool.AvailableObjectCount);
+            Assert.True(pool.GetObject().IsFailure);
+
+            Assert.True(pool.ReturnObject(lease1).IsSuccess);
+            Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(1, pool.AvailableObjectCount);
+
+            Assert.True(pool.ReturnObject(lease2).IsSuccess);
+            Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(2, pool.AvailableObjectCount);
+        }
+
+        // DynamicObjectPool with factory producing value-equal records
+        using (var pool = new DynamicObjectPool<PooledResource>(
+            () => new PooledResource(1),
+            new PoolConfiguration<PooledResource> { MaxActiveObjects = 2, MaxPoolSize = 2 }))
+        {
+            var lease1 = pool.GetObject().Unwrap();
+            var lease2 = pool.GetObject().Unwrap();
+
+            Assert.Equal(2, pool.Statistics.CurrentActiveObjects);
+            Assert.True(pool.GetObject().IsFailure);
+
+            lease1.Dispose();
+            Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(1, pool.AvailableObjectCount);
+
+            lease2.Dispose();
+            Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(2, pool.AvailableObjectCount);
+        }
+
+        // QueryableObjectPool
+        var q1 = new PooledResource(1);
+        var q2 = new PooledResource(1);
+        using (var pool = new QueryableObjectPool<PooledResource>([q1, q2], new PoolConfiguration<PooledResource> { MaxActiveObjects = 2 }))
+        {
+            var lease1 = pool.GetObject(x => x.Id == 1).Unwrap();
+            var lease2 = pool.GetObject(x => x.Id == 1).Unwrap();
+
+            Assert.Equal(2, pool.Statistics.CurrentActiveObjects);
+            Assert.True(pool.ReturnObject(lease1).IsSuccess);
+            Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+            Assert.True(pool.ReturnObject(lease2).IsSuccess);
+            Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(2, pool.AvailableObjectCount);
+        }
+    }
+
+    [Fact]
+    public void DuplicateValueTypeInstances_TrackedIndependentlyByLeaseId()
+    {
+        using var pool = new ObjectPool<int>([42, 42], new PoolConfiguration<int> { MaxActiveObjects = 2 });
+
+        var lease1 = pool.GetObject().Unwrap();
+        var lease2 = pool.GetObject().Unwrap();
+
+        Assert.Equal(42, lease1.Unwrap());
+        Assert.Equal(42, lease2.Unwrap());
+        Assert.Equal(2, pool.Statistics.CurrentActiveObjects);
+        Assert.True(pool.GetObject().IsFailure);
+
+        Assert.True(pool.ReturnObject(lease1).IsSuccess);
+        Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.AvailableObjectCount);
+
+        Assert.True(pool.ReturnObject(lease2).IsSuccess);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(2, pool.AvailableObjectCount);
+    }
+
+    [Fact]
+    public void Eviction_AndShutdown_DistinguishValueEqualRecordInstancesByReferenceIdentity()
+    {
+        var expired = new DisposablePooledResource(1);
+        var healthy = new DisposablePooledResource(1);
+        Assert.Equal(expired, healthy);
+        Assert.NotSame(expired, healthy);
+
+        var config = new PoolConfiguration<DisposablePooledResource>
+        {
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                DisposeEvictedObjects = true,
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) => ReferenceEquals(obj, expired)
+            }
+        };
+
+        // healthy is pushed last so it sits on top of expired
+        var pool = new DynamicObjectPool<DisposablePooledResource>(
+            () => new DisposablePooledResource(1),
+            [expired, healthy],
+            config);
+
+        pool.TriggerEviction();
+
+        Assert.True(expired.IsDisposed);
+        Assert.False(healthy.IsDisposed);
+        Assert.Equal(1, pool.AvailableObjectCount);
+
+        // Also verify two active value-equal disposable records are both disposed on shutdown
+        var active1 = pool.GetObject().Unwrap().Unwrap();
+        var active2 = pool.GetObject().Unwrap().Unwrap();
+        Assert.Same(healthy, active1);
+        Assert.NotSame(active1, active2);
+
+        pool.Dispose();
+
+        Assert.True(active1.IsDisposed);
+        Assert.True(active2.IsDisposed);
     }
 }
