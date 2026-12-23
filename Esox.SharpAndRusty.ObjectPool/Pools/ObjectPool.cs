@@ -40,9 +40,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     protected readonly ILogger? Logger;
 
     /// <summary>
-    /// Signals waiting callers that an object has been returned to the pool.
+    /// Asynchronous waiter queue used to notify callers waiting in <see cref="GetObjectAsync"/> without accumulating permits.
     /// </summary>
-    protected readonly SemaphoreSlim _availabilitySignal = new(0, int.MaxValue);
+    private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
     /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
@@ -147,6 +147,22 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Signals one waiting asynchronous caller that an object or active slot has become available.
+    /// </summary>
+    protected void SignalAvailability()
+    {
+        _availabilityWaiters.SignalOne();
+    }
+
+    /// <summary>
+    /// Signals all waiting asynchronous callers that objects have become available.
+    /// </summary>
+    protected void SignalAllAvailability()
+    {
+        _availabilityWaiters.SignalAll();
+    }
+
+    /// <summary>
     /// Returns an object from the pool. If no objects are available, an exception is thrown.
     /// </summary>
     /// <returns>A PoolModel object</returns>
@@ -241,6 +257,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -252,6 +269,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            SignalAvailability();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -259,7 +277,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        SignalAvailability();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -309,6 +327,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -335,6 +354,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -346,6 +366,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            SignalAvailability();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -353,7 +374,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        SignalAvailability();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -490,15 +511,33 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         while (true)
         {
+            if (Disposed)
+            {
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("ObjectPool has been disposed"));
+            }
+
+            // Enqueue waiter before re-checking to prevent lost wakeups.
+            var waiter = _availabilityWaiters.Enqueue();
+
+            poolModel = GetObject();
+            if (poolModel.IsSuccess)
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
+                return poolModel;
+            }
+
             bool signalled;
             try
             {
-                signalled = await _availabilitySignal
-                    .WaitAsync(effectiveTimeout, timeoutCts.Token)
+                signalled = await waiter.Task
+                    .WaitAsync(timeoutCts.Token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalCancelled);
@@ -506,13 +545,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 }
                 // Inner timeout CTS fired.
                 Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
-                return Error.New(String.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+                return Error.New(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
             }
 
             if (!signalled)
             {
-                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
-                return Error.New(String.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("ObjectPool has been disposed"));
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -522,7 +560,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
                 return poolModel;
             }
-            // Another thread consumed the object; loop and wait again.
+            // Another thread consumed the object; loop and re-enqueue.
         }
     }
 
@@ -641,7 +679,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         Volatile.Write(ref _availableCount, 0);
         Volatile.Write(ref _activeCount, 0);
 
-        _availabilitySignal.Dispose();
+        _availabilityWaiters.Dispose();
         Disposed = true;
         GC.SuppressFinalize(this);
     }
@@ -708,7 +746,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             Volatile.Write(ref _availableCount, 0);
             Volatile.Write(ref _activeCount, 0);
 
-            _availabilitySignal.Dispose();
+            _availabilityWaiters.Dispose();
             Disposed = true;
         }
     }

@@ -448,6 +448,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -459,6 +460,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            SignalAvailability();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -469,7 +471,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        SignalAvailability();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -525,6 +527,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -554,6 +557,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
+                SignalAvailability();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -570,6 +574,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            SignalAvailability();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -580,7 +585,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        SignalAvailability();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -714,6 +719,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                         }
 
                         AvailableObjects.Push(newObj!);
+                        SignalAvailability();
                         _evictionManager?.TrackObject(newObj!);
                         _warmupStatus.ObjectsCreated++;
                     }

@@ -1,5 +1,7 @@
-﻿using Esox.SharpAndRusty.ObjectPool.Pools;
+﻿using Esox.SharpAndRusty.ObjectPool.Models;
+using Esox.SharpAndRusty.ObjectPool.Pools;
 using Esox.SharpAndRusty.Extensions;
+using Esox.SharpAndRusty.Types;
 
 namespace Esox.SharpAndRusty.ObjectPool.Tests;
 
@@ -54,5 +56,107 @@ public class AsyncPoolTests
         await cts.CancelAsync();
         await Assert.ThrowsAsync<OperationCanceledException>(async () =>
             await pool.GetObjectAsync(cancellationToken: cts.Token));
+    }
+
+    [Fact]
+    public async Task SyncChurn_DoesNotAccumulatePermitsOrSpinGetObjectAsync()
+    {
+        // Arrange: perform many synchronous acquire/return cycles before exhausting the pool.
+        using var pool = new ObjectPool<int>([1]);
+        for (var i = 0; i < 10_000; i++)
+        {
+            using var item = pool.GetObject().Unwrap();
+        }
+
+        // Exhaust the pool
+        using var held = pool.GetObject().Unwrap();
+        var emptyBefore = pool.Statistics.PoolEmptyCount;
+
+        // Act: wait briefly on the exhausted pool
+        var result = await pool.GetObjectAsync(TimeSpan.FromMilliseconds(50));
+
+        // Assert: failed with timeout, and did NOT spin through 10,000 stale permits
+        // (only initial check + post-enqueue double-check = 2 empty attempts)
+        Assert.True(result.IsFailure);
+        Assert.Equal(2, pool.Statistics.PoolEmptyCount - emptyBefore);
+    }
+
+    [Fact]
+    public async Task QueryablePool_SyncChurnAndNonMatchingReturn_DoesNotSpinGetObjectAsync()
+    {
+        // Arrange
+        using var pool = new QueryableObjectPool<int>([1, 2]);
+        for (var i = 0; i < 10_000; i++)
+        {
+            using var item = pool.GetObject().Unwrap();
+        }
+
+        // Hold both objects
+        var held1 = pool.GetObject(x => x == 1).Unwrap();
+        using var held2 = pool.GetObject(x => x == 2).Unwrap();
+
+        var predicateInvocations = 0;
+        var waitTask = pool.GetObjectAsync(x =>
+        {
+            Interlocked.Increment(ref predicateInvocations);
+            return x == 2;
+        }, TimeSpan.FromMilliseconds(100));
+
+        // Return non-matching item (1) while waiter wants (2)
+        await Task.Delay(20);
+        held1.Dispose();
+
+        var result = await waitTask;
+
+        // Assert: waiter timed out without spinning in a tight loop on the non-matching item
+        Assert.True(result.IsFailure);
+        Assert.True(predicateInvocations < 20, $"Expected bounded predicate checks, but observed {predicateInvocations} (spin loop).");
+    }
+
+    [Fact]
+    public async Task GetObjectAsync_WakesImmediately_WhenActiveSlotFreedByValidationFailure()
+    {
+        // Arrange: 2 objects available, MaxActiveObjects = 1; first returned object fails validation.
+        var config = new PoolConfiguration<int>
+        {
+            MaxPoolSize = 2,
+            MaxActiveObjects = 1,
+            ValidateOnReturn = true,
+            ValidationFunction = x => x > 1 ? Unit.Value : Error.New("Invalid")
+        };
+        using var pool = new ObjectPool<int>([2, 1], config);
+
+        var first = pool.GetObject().Unwrap(); // pops 1 (top of stack)
+        var waitTask = pool.GetObjectAsync(TimeSpan.FromSeconds(5));
+
+        await Task.Delay(20);
+        first.Dispose(); // fails validation, discards 1, frees active slot -> should wake waiter for 2
+
+        var completed = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(waitTask, completed);
+
+        var secondResult = await waitTask;
+        Assert.True(secondResult.IsSuccess);
+        using var second = secondResult.Unwrap();
+        Assert.Equal(2, second.Unwrap());
+    }
+
+    [Fact]
+    public async Task GetObjectAsync_WakesImmediately_WhenPoolIsDisposed()
+    {
+        // Arrange
+        var pool = new ObjectPool<int>([1]);
+        var held = pool.GetObject().Unwrap();
+
+        var waitTask = pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(20);
+
+        // Act: dispose the pool while waiter is sleeping
+        pool.Dispose();
+
+        // Assert: waiter completes promptly with a failure result instead of waiting 10 seconds
+        var completed = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(waitTask, completed);
+        Assert.True((await waitTask).IsFailure);
     }
 }

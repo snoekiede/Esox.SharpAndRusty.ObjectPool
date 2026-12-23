@@ -41,9 +41,9 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     protected readonly ILogger? Logger;
 
     /// <summary>
-    /// Signals waiting callers that an object has been returned to the pool.
+    /// Asynchronous waiter queue used to notify callers waiting in <see cref="GetObjectAsync(TimeSpan, CancellationToken)"/> without accumulating permits.
     /// </summary>
-    private readonly SemaphoreSlim _availabilitySignal = new(0, int.MaxValue);
+    private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
     /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
@@ -303,6 +303,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -314,6 +315,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            _availabilityWaiters.SignalAll();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -321,7 +323,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         }
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        _availabilityWaiters.SignalAll();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -369,6 +371,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -389,6 +392,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                _availabilityWaiters.SignalAll();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = this.ActiveObjects.Count;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -400,6 +404,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            _availabilityWaiters.SignalAll();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = this.ActiveObjects.Count;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -407,7 +412,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         }
 
         this.AvailableObjects.Push(unwrapped);
-        _availabilitySignal.Release();
+        _availabilityWaiters.SignalAll();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = this.ActiveObjects.Count;
@@ -667,15 +672,32 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
         while (true)
         {
+            if (Disposed)
+            {
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("Pool has been disposed"));
+            }
+
+            // Enqueue waiter before re-checking to prevent lost wakeups.
+            var waiter = _availabilityWaiters.Enqueue();
+
+            if (TryGetObject(out poolModel).IsSuccess)
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
+                return poolModel!;
+            }
+
             bool signalled;
             try
             {
-                signalled = await _availabilitySignal
-                    .WaitAsync(effectiveTimeout, timeoutCts.Token)
+                signalled = await waiter.Task
+                    .WaitAsync(timeoutCts.Token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalCancelled);
@@ -687,8 +709,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             if (!signalled)
             {
-                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
-                return ExtendedResult<PoolModel<T>,Error>.Err(Error.New(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout)));
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("Pool has been disposed"));
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -730,15 +751,32 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
         while (true)
         {
+            if (Disposed)
+            {
+                return Error.New("Already disposed");
+            }
+
+            // Enqueue waiter before re-checking to prevent lost wakeups.
+            var waiter = _availabilityWaiters.Enqueue();
+
+            if (TryGetObject(query, out poolModel).IsSuccess)
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: false);
+                Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
+                return poolModel!;
+            }
+
             bool signalled;
             try
             {
-                signalled = await _availabilitySignal
-                    .WaitAsync(effectiveTimeout, timeoutCts.Token)
+                signalled = await waiter.Task
+                    .WaitAsync(timeoutCts.Token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: false);
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalCancelled);
@@ -750,8 +788,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             if (!signalled)
             {
-                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingForObjectMatchingQueryFromPoolAfter, effectiveTimeout);
-                return Error.New(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+                return Error.New("Already disposed");
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -761,8 +798,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
                 Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
                 return poolModel!;
             }
-            // A non-matching object was returned; put the signal back for the next waiter.
-            _availabilitySignal.Release();
+            // A non-matching object was returned; loop and re-enqueue until the next return (no spin).
         }
     }
 
@@ -975,7 +1011,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             Volatile.Write(ref _availableCount, 0);
             Volatile.Write(ref _activeCount, 0);
 
-            _availabilitySignal.Dispose();
+            _availabilityWaiters.Dispose();
             Disposed = true;
         }
     }
