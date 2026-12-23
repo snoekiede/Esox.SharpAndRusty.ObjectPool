@@ -141,60 +141,88 @@ public class EvictionManager<T> : IDisposable where T : notnull
     /// <returns>Number of objects evicted</returns>
     public int RunEviction(IEnumerable<T> objects, Action<T> removeAction)
     {
+        ArgumentNullException.ThrowIfNull(removeAction);
+        return RunEviction(objects, obj =>
+        {
+            removeAction(obj);
+            return true;
+        });
+    }
+
+    /// <summary>
+    /// Runs eviction on a collection of objects, only disposing and untracking objects
+    /// for which <paramref name="tryRemoveFunc"/> succeeds in claiming ownership.
+    /// </summary>
+    /// <param name="objects">Objects to check for eviction</param>
+    /// <param name="tryRemoveFunc">Callback that attempts to atomically remove the object from the pool; returns <c>true</c> only if ownership was transferred.</param>
+    /// <returns>Number of objects evicted</returns>
+    public int RunEviction(IEnumerable<T> objects, Func<T, bool> tryRemoveFunc)
+    {
+        ArgumentNullException.ThrowIfNull(tryRemoveFunc);
         if (_configuration.Policy == EvictionPolicy.None) return 0;
 
         var stopwatch = Stopwatch.StartNew();
         var evictedCount = 0;
 
-        foreach (var obj in objects.Take(_configuration.MaxEvictionsPerRun))
+        foreach (var obj in objects)
         {
+            if (evictedCount >= _configuration.MaxEvictionsPerRun)
+            {
+                break;
+            }
+
             if (!_metadata.TryGetValue(obj, out var metadata))
             {
                 continue;
             }
 
-            if (ShouldEvictInternal(obj, metadata))
+            if (!ShouldEvictInternal(obj, metadata))
             {
-                // Determine eviction reason for statistics
-                bool ttlExpired = metadata.Age >= _configuration.TimeToLive;
-                bool idleExpired = metadata.IdleTime >= _configuration.IdleTimeout;
-                bool customEviction = _configuration.CustomEvictionPredicate?.Invoke(obj, metadata) ?? false;
-
-                if (ttlExpired) _statistics.TtlEvictions++;
-                if (idleExpired) _statistics.IdleEvictions++;
-                if (customEviction) _statistics.CustomEvictions++;
-
-                _logger?.LogDebug(
-                    "Evicting object: Age={Age}, Idle={Idle}, AccessCount={Count}, TTL={TTL}, Idle={IdleExpired}, Custom={Custom}",
-                    metadata.Age,
-                    metadata.IdleTime,
-                    metadata.AccessCount,
-                    ttlExpired,
-                    idleExpired,
-                    customEviction);
-
-                // Remove from pool
-                removeAction(obj);
-
-                // Dispose if configured
-                if (_configuration.DisposeEvictedObjects && obj is IDisposable disposable)
-                {
-                    try
-                    {
-                        disposable.Dispose();
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        _logger?.LogError(ex, "Error disposing evicted object");
-                    }
-                }
-
-                // Untrack
-                _metadata.TryRemove(obj, out _);
-
-                evictedCount++;
-                _statistics.TotalEvictions++;
+                continue;
             }
+
+            // Atomically transfer ownership from the pool before disposing or untracking.
+            if (!tryRemoveFunc(obj))
+            {
+                continue;
+            }
+
+            // Determine eviction reason for statistics
+            bool ttlExpired = metadata.Age >= _configuration.TimeToLive;
+            bool idleExpired = metadata.IdleTime >= _configuration.IdleTimeout;
+            bool customEviction = _configuration.CustomEvictionPredicate?.Invoke(obj, metadata) ?? false;
+
+            if (ttlExpired) _statistics.TtlEvictions++;
+            if (idleExpired) _statistics.IdleEvictions++;
+            if (customEviction) _statistics.CustomEvictions++;
+
+            _logger?.LogDebug(
+                "Evicting object: Age={Age}, Idle={Idle}, AccessCount={Count}, TTL={TTL}, Idle={IdleExpired}, Custom={Custom}",
+                metadata.Age,
+                metadata.IdleTime,
+                metadata.AccessCount,
+                ttlExpired,
+                idleExpired,
+                customEviction);
+
+            // Dispose only after ownership has been successfully claimed
+            if (_configuration.DisposeEvictedObjects && obj is IDisposable disposable)
+            {
+                try
+                {
+                    disposable.Dispose();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    _logger?.LogError(ex, "Error disposing evicted object");
+                }
+            }
+
+            // Untrack
+            _metadata.TryRemove(obj, out _);
+
+            evictedCount++;
+            _statistics.TotalEvictions++;
         }
 
         stopwatch.Stop();

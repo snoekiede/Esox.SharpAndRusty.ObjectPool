@@ -359,12 +359,145 @@ public class EvictionTests
         Assert.NotNull(stats);
         Assert.True(stats.TotalEvictions <= 2);
     }
+
+    [Fact]
+    public void Eviction_MiddleOfStackExpiredObject_IsRemovedAndDisposedWithoutLeavingDisposedObjectInPool()
+    {
+        // Arrange: build stack [Top: healthyA, Middle: expiredB, Bottom: healthyC]
+        var healthyC = new DisposableTestObject(null);
+        var expiredB = new DisposableTestObject(null);
+        var healthyA = new DisposableTestObject(null);
+
+        var config = new PoolConfiguration<DisposableTestObject>
+        {
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                DisposeEvictedObjects = true,
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) => ReferenceEquals(obj, expiredB)
+            }
+        };
+
+        // ConcurrentStack(IEnumerable) pushes elements in iteration order, so healthyA ends up on top.
+        using var pool = new DynamicObjectPool<DisposableTestObject>(
+            () => new DisposableTestObject(null),
+            [healthyC, expiredB, healthyA],
+            config);
+
+        // Act
+        pool.TriggerEviction();
+
+        // Assert
+        Assert.True(expiredB.IsDisposed);
+        Assert.False(healthyA.IsDisposed);
+        Assert.False(healthyC.IsDisposed);
+        Assert.Equal(2, pool.AvailableObjectCount);
+
+        var first = pool.GetObject().Unwrap();
+        var second = pool.GetObject().Unwrap();
+        var acquired = new[] { first.Unwrap(), second.Unwrap() };
+
+        Assert.DoesNotContain(expiredB, acquired);
+        Assert.Contains(healthyA, acquired);
+        Assert.Contains(healthyC, acquired);
+        Assert.All(acquired, o => Assert.False(o.IsDisposed));
+
+        first.Dispose();
+        second.Dispose();
+    }
+
+    [Fact]
+    public void EvictionManager_WhenTryRemoveFails_DoesNotDisposeOrUntrackObject()
+    {
+        // Arrange
+        var obj = new DisposableTestObject(null);
+        var config = new EvictionConfiguration
+        {
+            Policy = EvictionPolicy.TimeToLive,
+            TimeToLive = TimeSpan.Zero,
+            DisposeEvictedObjects = true,
+            EnableBackgroundEviction = false
+        };
+
+        using var manager = new EvictionManager<DisposableTestObject>(config);
+        manager.TrackObject(obj);
+
+        // Act: simulate failed ownership claim (e.g., object was concurrently acquired)
+        var evicted = manager.RunEviction([obj], _ => false);
+
+        // Assert
+        Assert.Equal(0, evicted);
+        Assert.False(obj.IsDisposed);
+        Assert.NotNull(manager.GetMetadata(obj));
+        Assert.Equal(0, manager.GetStatistics().TotalEvictions);
+    }
+
+    [Fact]
+    public async Task ConcurrentAcquisitionAndEviction_NeverReturnsDisposedObject()
+    {
+        // Arrange
+        var config = new PoolConfiguration<DisposableTestObject>
+        {
+            MaxPoolSize = 16,
+            MaxActiveObjects = 16,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromMilliseconds(15),
+                DisposeEvictedObjects = true,
+                EnableBackgroundEviction = false
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<DisposableTestObject>(
+            () => new DisposableTestObject(null),
+            config);
+        await pool.WarmUpAsync(8);
+
+        var observedDisposed = 0;
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
+
+        var consumerTasks = Enumerable.Range(0, 6).Select(_ => Task.Run(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                var result = pool.GetObject();
+                if (result.IsSuccess)
+                {
+                    using var model = result.Unwrap();
+                    if (model.Unwrap().IsDisposed)
+                    {
+                        Interlocked.Increment(ref observedDisposed);
+                    }
+                    Thread.SpinWait(50);
+                }
+            }
+        })).ToArray();
+
+        var evictionTask = Task.Run(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                pool.TriggerEviction();
+                Thread.Sleep(5);
+            }
+        });
+
+        await Task.WhenAll(consumerTasks.Append(evictionTask));
+
+        // Assert
+        Assert.Equal(0, observedDisposed);
+    }
 }
 
 // Helper class for testing disposal
 public class DisposableTestObject(Action? onDispose) : IDisposable
 {
-    private bool _disposed;
+    private volatile bool _disposed;
+
+    public bool IsDisposed => _disposed;
 
     public void Dispose()
     {

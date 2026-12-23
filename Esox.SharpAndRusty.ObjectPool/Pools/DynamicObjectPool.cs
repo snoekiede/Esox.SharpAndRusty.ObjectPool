@@ -192,36 +192,64 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             var objectsToCheck = AvailableObjects.ToArray();
             _evictionManager.RunEviction(objectsToCheck, obj =>
             {
-                // Execute eviction hook before removing
+                if (!TryClaimAvailableObject(obj))
+                {
+                    return false;
+                }
+
+                // Execute eviction hook only after ownership has been claimed
                 _lifecycleHookManager?.ExecuteOnEvict(obj, EvictionReason.TimeToLive);
 
-                // Remove from available stack
-                if (AvailableObjects.TryPop(out var removed) && EqualityComparer<T>.Default.Equals(removed, obj))
-                {
-                    ReleaseAvailableSlot();
-                    Logger?.LogDebug("Evicted object from pool");
+                Logger?.LogDebug("Evicted object from pool");
 
-                    // Execute dispose hook if object will be disposed
-                    if (Configuration.EvictionConfiguration?.DisposeEvictedObjects == true &&
-                        obj is IDisposable)
-                    {
-                        _lifecycleHookManager?.ExecuteOnDispose(obj);
-                    }
-                }
-                else
+                // Execute dispose hook if object will be disposed
+                if (Configuration.EvictionConfiguration?.DisposeEvictedObjects == true &&
+                    obj is IDisposable)
                 {
-                    // Put it back if it wasn't the one we wanted to remove
-                    if (removed != null)
-                    {
-                        AvailableObjects.Push(removed);
-                    }
+                    _lifecycleHookManager?.ExecuteOnDispose(obj);
                 }
+
+                return true;
             });
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Logger?.LogError(ex, "Error during eviction check");
         }
+    }
+
+    private bool TryClaimAvailableObject(T target)
+    {
+        var tempStack = new Stack<T>();
+        var claimed = false;
+
+        try
+        {
+            while (AvailableObjects.TryPop(out var item))
+            {
+                if (EqualityComparer<T>.Default.Equals(item, target))
+                {
+                    claimed = true;
+                    break;
+                }
+
+                tempStack.Push(item);
+            }
+        }
+        finally
+        {
+            while (tempStack.Count > 0)
+            {
+                AvailableObjects.Push(tempStack.Pop());
+            }
+        }
+
+        if (claimed)
+        {
+            ReleaseAvailableSlot();
+        }
+
+        return claimed;
     }
 
     /// <summary>
