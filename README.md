@@ -1,6 +1,6 @@
 # Esox.SharpAndRusty.ObjectPool
 
-A thread-safe, production-ready generic object pool for **.NET 8, .NET 9, .NET 10, and .NET 11** built on a Result-based API (no unexpected exceptions from pool operations). Supports dependency injection, circuit breaking, eviction, lifecycle hooks, OpenTelemetry metrics, health checks, scoped pools, pooling policies, and automatic warm-up.
+A thread-safe generic object pool for **.NET 8, .NET 9, .NET 10, and .NET 11** built on a Result-based API (no unexpected exceptions from pool operations). Supports dependency injection, circuit breaking, eviction, lifecycle hooks, OpenTelemetry metrics, health checks, scoped pools, pooling policies, and automatic warm-up.
 
 > ⚠️ **Disclaimer** — see [Disclaimer](#disclaimer) at the bottom of this file.
 
@@ -86,7 +86,7 @@ if (result.IsSuccess)
 |---|---|
 | `ObjectPool<T>` | Fixed-size pool. Objects are provided at construction. |
 | `DynamicObjectPool<T>` | Grows on demand using a factory. Supports circuit breaking, eviction, and warm-up. |
-| `QueryableObjectPool<T>` | Extends `DynamicObjectPool<T>` with predicate-based object selection. |
+| `QueryableObjectPool<T>` | Extends `ObjectPool<T>` with predicate-based object selection. |
 
 ---
 
