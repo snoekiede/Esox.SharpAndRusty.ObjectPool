@@ -1,9 +1,11 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Eviction;
+using Esox.SharpAndRusty.ObjectPool.Interfaces;
 using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
 using Esox.SharpAndRusty.ObjectPool.Tests.Models;
 using Esox.SharpAndRusty.Extensions;
+using Esox.SharpAndRusty.Types;
 
 namespace Esox.SharpAndRusty.ObjectPool.Tests.Lifecycle;
 
@@ -329,6 +331,167 @@ public class LifecycleHooksTests
 
         // Assert
         Assert.True(acquireCalled);
+    }
+
+    [Fact]
+    public void OnReturn_IsCalled_WhenReturnedViaUsingDisposal()
+    {
+        // Arrange
+        var executionOrder = new List<string>();
+        var hooks = new LifecycleHooks<Car>
+        {
+            OnCreate = _ => executionOrder.Add("Create"),
+            OnAcquire = _ => executionOrder.Add("Acquire"),
+            OnReturn = _ => executionOrder.Add("Return")
+        };
+
+        var config = new PoolConfiguration<Car> { LifecycleHooks = hooks };
+        using var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
+
+        // Act - PoolModel.Dispose() dispatches through IObjectPool<T>.ReturnObject
+        using (var obj = pool.GetObject().Unwrap()) { }
+
+        // Assert
+        Assert.Equal(["Create", "Acquire", "Return"], executionOrder);
+        Assert.Equal(1, pool.GetLifecycleHookStatistics()?.ReturnCalls);
+    }
+
+    [Fact]
+    public void OnValidationFailed_IsCalled_WhenReturnedViaUsingDisposal()
+    {
+        // Arrange
+        var returnCalled = false;
+        var validationFailedCalled = false;
+        var hooks = new LifecycleHooks<Car>
+        {
+            OnReturn = _ => returnCalled = true,
+            OnValidationFailed = _ => validationFailedCalled = true
+        };
+
+        var config = new PoolConfiguration<Car>
+        {
+            LifecycleHooks = hooks,
+            ValidateOnReturn = true,
+            ValidationFunction = _ => Error.New("Invalid")
+        };
+        using var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
+
+        // Act - PoolModel.Dispose() dispatches through IObjectPool<T>.ReturnObject
+        using (var obj = pool.GetObject().Unwrap()) { }
+
+        // Assert
+        Assert.True(returnCalled);
+        Assert.True(validationFailedCalled);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(1, pool.GetLifecycleHookStatistics()?.ValidationFailedCalls);
+    }
+
+    [Fact]
+    public void ReturnObject_ViaBaseAndInterfaceReferences_DispatchesToDynamicOverride()
+    {
+        // Arrange
+        var returnCount = 0;
+        var hooks = new LifecycleHooks<Car>
+        {
+            OnReturn = _ => returnCount++
+        };
+
+        var config = new PoolConfiguration<Car> { LifecycleHooks = hooks };
+        using var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
+        ObjectPool<Car> baseRef = pool;
+        IObjectPool<Car> interfaceRef = pool;
+
+        // Act
+        var obj1 = baseRef.GetObject().Unwrap();
+        Assert.True(baseRef.ReturnObject(obj1).IsSuccess);
+
+        var obj2 = interfaceRef.GetObject().Unwrap();
+        Assert.True(interfaceRef.ReturnObject(obj2).IsSuccess);
+
+        // Assert
+        Assert.Equal(2, returnCount);
+        Assert.Equal(2, pool.GetLifecycleHookStatistics()?.ReturnCalls);
+    }
+
+    [Fact]
+    public async Task ReturnObjectAsync_ViaInterface_ExecutesAsyncReturnHookAndValidationFailed()
+    {
+        // Arrange
+        var events = new List<string>();
+        var failValidation = false;
+
+        var hooks = new LifecycleHooks<Car>
+        {
+            OnReturnAsync = async _ =>
+            {
+                await Task.Yield();
+                events.Add("OnReturnAsync");
+            },
+            OnValidationFailed = _ => events.Add("OnValidationFailed")
+        };
+
+        var config = new PoolConfiguration<Car>
+        {
+            LifecycleHooks = hooks,
+            ValidateOnReturn = true,
+            AsyncValidationFunction = async _ =>
+            {
+                await Task.Yield();
+                return failValidation
+                    ? ExtendedResult<Unit, Error>.Err(Error.New("Invalid"))
+                    : ExtendedResult<Unit, Error>.Ok(Unit.Value);
+            },
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.IdleTimeout,
+                IdleTimeout = TimeSpan.FromMinutes(5),
+                EnableBackgroundEviction = false
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
+        IObjectPool<Car> interfaceRef = pool;
+
+        // Act 1: Successful async return
+        var obj1 = interfaceRef.GetObject().Unwrap();
+        var res1 = await interfaceRef.ReturnObjectAsync(obj1);
+
+        // Act 2: Failed async validation on async return
+        failValidation = true;
+        var obj2 = interfaceRef.GetObject().Unwrap();
+        var res2 = await interfaceRef.ReturnObjectAsync(obj2);
+
+        // Assert
+        Assert.True(res1.IsSuccess);
+        Assert.True(res2.IsFailure);
+        Assert.Equal(["OnReturnAsync", "OnReturnAsync", "OnValidationFailed"], events);
+        Assert.Equal(2, pool.GetLifecycleHookStatistics()?.ReturnCalls);
+        Assert.Equal(1, pool.GetLifecycleHookStatistics()?.ValidationFailedCalls);
+        Assert.Equal(0, pool.AvailableObjectCount);
+    }
+
+    [Fact]
+    public async Task ReturnObjectAsync_FallsBackToSyncOnReturn_WhenOnReturnAsyncIsNotConfigured()
+    {
+        // Arrange
+        var syncReturnCalled = false;
+        var hooks = new LifecycleHooks<Car>
+        {
+            OnReturn = _ => syncReturnCalled = true
+        };
+
+        var config = new PoolConfiguration<Car> { LifecycleHooks = hooks };
+        await using var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
+        IObjectPool<Car> interfaceRef = pool;
+
+        // Act
+        var obj = interfaceRef.GetObject().Unwrap();
+        var result = await interfaceRef.ReturnObjectAsync(obj);
+
+        // Assert
+        Assert.True(result.IsSuccess);
+        Assert.True(syncReturnCalled);
+        Assert.Equal(1, pool.GetLifecycleHookStatistics()?.ReturnCalls);
     }
 }
 

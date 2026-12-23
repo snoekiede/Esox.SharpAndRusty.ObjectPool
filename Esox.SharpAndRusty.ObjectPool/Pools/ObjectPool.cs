@@ -45,6 +45,16 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     protected readonly SemaphoreSlim _availabilitySignal = new(0, int.MaxValue);
 
     /// <summary>
+    /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
+    /// </summary>
+    private int _activeCount;
+
+    /// <summary>
+    /// Atomically tracked count of reserved/available object slots for enforcing <see cref="PoolConfiguration{T}.MaxPoolSize"/>.
+    /// </summary>
+    private int _availableCount;
+
+    /// <summary>
     /// Flag to track if the pool has been disposed. Volatile ensures cross-thread visibility.
     /// </summary>
     protected volatile bool Disposed;
@@ -68,17 +78,72 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
         this.ActiveObjects = new ConcurrentDictionary<T, byte>();
-        IEnumerable<T> collection = initialObjects.ToList();
-        this.AvailableObjects = new ConcurrentStack<T>(collection);
-
-        if (collection.Count() > this.Configuration.MaxPoolSize)
+        var collection = initialObjects.ToList();
+        if (collection.Count > this.Configuration.MaxPoolSize)
         {
             throw new ArgumentException(string.Format(PoolConstants.Messages.InitialObjectsExceedMaxFormat,
-                collection.Count(), this.Configuration.MaxPoolSize));
+                collection.Count, this.Configuration.MaxPoolSize));
         }
 
+        this.AvailableObjects = new ConcurrentStack<T>(collection);
+        this._availableCount = collection.Count;
+
         logger?.LogInformation(PoolConstants.Messages.ObjectpoolCreatedWithInitialcountObjectsMaxpoolsizeMaxactive,
-            collection.Count(), this.Configuration.MaxPoolSize, this.Configuration.MaxActiveObjects);
+            collection.Count, this.Configuration.MaxPoolSize, this.Configuration.MaxActiveObjects);
+    }
+
+    /// <summary>
+    /// Atomically reserves an active object slot if the current count is below <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
+    /// </summary>
+    protected bool TryReserveActiveSlot()
+    {
+        var max = Configuration.MaxActiveObjects;
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _activeCount);
+            if (current >= max)
+            {
+                return false;
+            }
+        } while (Interlocked.CompareExchange(ref _activeCount, current + 1, current) != current);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Releases a previously reserved active object slot.
+    /// </summary>
+    protected void ReleaseActiveSlot()
+    {
+        Interlocked.Decrement(ref _activeCount);
+    }
+
+    /// <summary>
+    /// Atomically reserves an available pool slot if the current count is below <see cref="PoolConfiguration{T}.MaxPoolSize"/>.
+    /// </summary>
+    protected bool TryReserveAvailableSlot()
+    {
+        var max = Configuration.MaxPoolSize;
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _availableCount);
+            if (current >= max)
+            {
+                return false;
+            }
+        } while (Interlocked.CompareExchange(ref _availableCount, current + 1, current) != current);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Releases a previously reserved available pool slot.
+    /// </summary>
+    protected void ReleaseAvailableSlot()
+    {
+        Interlocked.Decrement(ref _availableCount);
     }
 
     /// <summary>
@@ -94,30 +159,48 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolAvailableCount, AvailableObjects.Count);
 
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             return Error.New(string.Format(PoolConstants.Messages.MaxActiveLimitFormat,
                 Configuration.MaxActiveObjects));
         }
 
-        if (!this.AvailableObjects.TryPop(out var result))
+        var activeSlotCommitted = false;
+        try
         {
-            statistics.IncrementPoolEmpty();
-            Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
+            if (!this.AvailableObjects.TryPop(out var result))
+            {
+                statistics.IncrementPoolEmpty();
+                Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
 
-            return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+                return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+            }
+
+            ReleaseAvailableSlot();
+
+            if (this.ActiveObjects.TryAdd(result, 0))
+            {
+                activeSlotCommitted = true;
+            }
+
+            statistics.IncrementRetrieved();
+            var activeCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.UpdatePeakIfHigher(activeCount);
+
+            Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
+                activeCount, AvailableObjects.Count);
+
+            return new PoolModel<T>(result, this);
         }
-        this.ActiveObjects.TryAdd(result, 0);
-
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-
-        return new PoolModel<T>(result, this);
+        finally
+        {
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
+            }
+        }
     }
 
     
@@ -126,7 +209,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// Returns an object to the pool. If the object is not in the pool, an exception is thrown.
     /// </summary>
     /// <param name="obj">The object to be returned</param>
-    public ExtendedResult<Unit,Error> ReturnObject(PoolModel<T> obj)
+    public virtual ExtendedResult<Unit,Error> ReturnObject(PoolModel<T> obj)
     {
         if (Disposed)
         {
@@ -141,6 +224,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
         }
+
+        ReleaseActiveSlot();
 
         // Validate object if configured
         if (Configuration is { ValidateOnReturn: true, ValidationFunction: not null })
@@ -163,8 +248,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
         }
 
-        // Check if we're exceeding pool size limit
-        if (this.AvailableObjects.Count >= Configuration.MaxPoolSize)
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             statistics.IncrementReturned();
@@ -189,7 +274,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// Asynchronously returns an object to the pool with async validation support
     /// </summary>
     /// <param name="obj">The object to be returned</param>
-    public async ValueTask<ExtendedResult<Unit, Error>> ReturnObjectAsync(PoolModel<T> obj)
+    public virtual async ValueTask<ExtendedResult<Unit, Error>> ReturnObjectAsync(PoolModel<T> obj)
     {
         if (Disposed)
         {
@@ -204,6 +289,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
         }
+
+        ReleaseActiveSlot();
 
         // Async validation takes precedence
         if (Configuration is { ValidateOnReturn: true, AsyncValidationFunction: not null })
@@ -255,8 +342,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
         }
 
-        // Check if we're exceeding pool size limit
-        if (this.AvailableObjects.Count >= Configuration.MaxPoolSize)
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             statistics.IncrementReturned();
@@ -551,6 +638,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         AvailableObjects.Clear();
         ActiveObjects.Clear();
+        Volatile.Write(ref _availableCount, 0);
+        Volatile.Write(ref _activeCount, 0);
 
         _availabilitySignal.Dispose();
         Disposed = true;
@@ -616,6 +705,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             AvailableObjects.Clear();
             ActiveObjects.Clear();
+            Volatile.Write(ref _availableCount, 0);
+            Volatile.Write(ref _activeCount, 0);
 
             _availabilitySignal.Dispose();
             Disposed = true;

@@ -46,6 +46,16 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
     private readonly SemaphoreSlim _availabilitySignal = new(0, int.MaxValue);
 
     /// <summary>
+    /// Atomically tracked count of reserved/active object slots for enforcing <see cref="PoolConfiguration{T}.MaxActiveObjects"/>.
+    /// </summary>
+    private int _activeCount;
+
+    /// <summary>
+    /// Atomically tracked count of reserved/available object slots for enforcing <see cref="PoolConfiguration{T}.MaxPoolSize"/>.
+    /// </summary>
+    private int _availableCount;
+
+    /// <summary>
     /// Flag to track if the pool has been disposed. Volatile ensures cross-thread visibility.
     /// </summary>
     protected volatile bool Disposed;
@@ -69,17 +79,60 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
         this.ActiveObjects = new ConcurrentDictionary<T, byte>();
-        this.AvailableObjects = new ConcurrentStack<T>(initialObjects);
-        this.Disposed = false;
-
         if (initialObjects.Count > this.Configuration.MaxPoolSize)
         {
             throw new ArgumentException(string.Format(PoolConstants.Messages.InitialObjectsExceedMaxFormat,
                 initialObjects.Count, this.Configuration.MaxPoolSize));
         }
 
+        this.AvailableObjects = new ConcurrentStack<T>(initialObjects);
+        this._availableCount = initialObjects.Count;
+        this.Disposed = false;
+
         logger?.LogInformation(PoolConstants.Messages.ObjectpoolCreatedWithInitialcountObjectsMaxpoolsizeMaxactive,
             initialObjects.Count, this.Configuration.MaxPoolSize, this.Configuration.MaxActiveObjects);
+    }
+
+    private bool TryReserveActiveSlot()
+    {
+        var max = Configuration.MaxActiveObjects;
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _activeCount);
+            if (current >= max)
+            {
+                return false;
+            }
+        } while (Interlocked.CompareExchange(ref _activeCount, current + 1, current) != current);
+
+        return true;
+    }
+
+    private void ReleaseActiveSlot()
+    {
+        Interlocked.Decrement(ref _activeCount);
+    }
+
+    private bool TryReserveAvailableSlot()
+    {
+        var max = Configuration.MaxPoolSize;
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _availableCount);
+            if (current >= max)
+            {
+                return false;
+            }
+        } while (Interlocked.CompareExchange(ref _availableCount, current + 1, current) != current);
+
+        return true;
+    }
+
+    private void ReleaseAvailableSlot()
+    {
+        Interlocked.Decrement(ref _availableCount);
     }
 
     /// <summary>
@@ -112,31 +165,48 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
         Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolAvailableCount, AvailableObjects.Count);
 
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
             return Error.New(string.Format(PoolConstants.Messages.MaxActiveLimitFormat,
                 Configuration.MaxActiveObjects));
         }
 
-        if (!this.AvailableObjects.TryPop(out var result))
+        var activeSlotCommitted = false;
+        try
         {
-            statistics.IncrementPoolEmpty();
-            Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
-            return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+            if (!this.AvailableObjects.TryPop(out var result))
+            {
+                statistics.IncrementPoolEmpty();
+                Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
+                return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+            }
+
+            ReleaseAvailableSlot();
+
+            if (this.ActiveObjects.TryAdd(result, 0))
+            {
+                activeSlotCommitted = true;
+            }
+
+            statistics.IncrementRetrieved();
+            var activeCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.UpdatePeakIfHigher(activeCount);
+
+            Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
+                activeCount, AvailableObjects.Count);
+
+            return new PoolModel<T>(result, this);
         }
-
-        this.ActiveObjects.TryAdd(result, 0);
-
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedFromPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-
-        return new PoolModel<T>(result, this);
+        finally
+        {
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
+            }
+        }
     }
 
     /// <summary>
@@ -152,7 +222,7 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             return Error.New("Object has been disposed");
         }
 
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
             poolModel = null;
@@ -160,25 +230,42 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
                 Configuration.MaxActiveObjects));
         }
 
-        if (!this.AvailableObjects.TryPop(out var result))
+        var activeSlotCommitted = false;
+        try
         {
-            statistics.IncrementPoolEmpty();
-            Logger?.LogDebug(PoolConstants.Messages.NoAvailableObjects);
-            poolModel = null;
-            return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+            if (!this.AvailableObjects.TryPop(out var result))
+            {
+                statistics.IncrementPoolEmpty();
+                Logger?.LogDebug(PoolConstants.Messages.NoAvailableObjects);
+                poolModel = null;
+                return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+            }
+
+            ReleaseAvailableSlot();
+
+            if (this.ActiveObjects.TryAdd(result, 0))
+            {
+                activeSlotCommitted = true;
+            }
+
+            statistics.IncrementRetrieved();
+            var activeCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.UpdatePeakIfHigher(activeCount);
+
+            poolModel = new PoolModel<T>(result, this);
+            Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedSuccessfullyActiveAvailable,
+                activeCount, AvailableObjects.Count);
+            return Unit.Value;
         }
-
-        this.ActiveObjects.TryAdd(result, 0);
-
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        poolModel = new PoolModel<T>(result, this);
-        Logger?.LogDebug(PoolConstants.Messages.ObjectRetrievedSuccessfullyActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-        return Unit.Value;
+        finally
+        {
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
+            }
+        }
     }
     /// <summary>
     /// Returns an object to the pool. If the object is not in the pool, an exception is thrown.
@@ -199,6 +286,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
         }
+
+        ReleaseActiveSlot();
 
         // Validate object if configured
         if (Configuration is { ValidateOnReturn: true, ValidationFunction: not null })
@@ -221,8 +310,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             }
         }
 
-        // Check if we're exceeding pool size limit
-        if (this.AvailableObjects.Count >= Configuration.MaxPoolSize)
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             statistics.IncrementReturned();
@@ -263,6 +352,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
         }
+
+        ReleaseActiveSlot();
 
         // Async validation takes precedence
         if (Configuration is { ValidateOnReturn: true, AsyncValidationFunction: not null })
@@ -305,8 +396,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             }
         }
 
-        // Check if we're exceeding pool size limit
-        if (this.AvailableObjects.Count >= Configuration.MaxPoolSize)
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             statistics.IncrementReturned();
@@ -341,74 +432,107 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
         Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolUsingQueryAvailableCount, AvailableObjects.Count);
 
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
             return Error.New(string.Format(PoolConstants.Messages.MaxActiveLimitFormat,
                 Configuration.MaxActiveObjects));
         }
 
-        // Create a snapshot of available objects
-        var availableObjects = this.AvailableObjects.ToArray();
-
-        // Find a matching object in the snapshot
-        var matchingObject = availableObjects.FirstOrDefault(query);
-        if (matchingObject == null || EqualityComparer<T>.Default.Equals(matchingObject, default))
+        var activeSlotCommitted = false;
+        try
         {
-            statistics.IncrementPoolEmpty();
-            Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
-            return ExtendedResult<PoolModel<T>, Error>.Err(Error.New(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
-        }
+            // Create a snapshot of available objects
+            var availableObjects = this.AvailableObjects.ToArray();
 
-        // Try to find and remove a matching object from the available objects
-        bool foundMatch = false;
-        T foundObject = default!;
-
-        // Create a temporary stack to hold non-matching objects
-        var tempStack = new ConcurrentStack<T>();
-
-        // Pop items from available stack until we find a match or empty the stack
-        while (!foundMatch && this.AvailableObjects.TryPop(out var item))
-        {
-            if (!foundMatch && query(item))
+            // Find a matching object in the snapshot
+            var matchingObject = availableObjects.FirstOrDefault(query);
+            if (matchingObject == null || EqualityComparer<T>.Default.Equals(matchingObject, default))
             {
-                // Found a matching object
-                foundMatch = true;
-                foundObject = item;
+                statistics.IncrementPoolEmpty();
+                Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
             }
-            else
+
+            // Try to find and remove a matching object from the available objects
+            bool foundMatch = false;
+            T foundObject = default!;
+
+            // Create a temporary stack to hold non-matching objects
+            var tempStack = new ConcurrentStack<T>();
+
+            try
             {
-                // Not a match, push to temp stack
-                tempStack.Push(item);
+                // Pop items from available stack until we find a match or empty the stack
+                while (!foundMatch && this.AvailableObjects.TryPop(out var item))
+                {
+                    bool isMatch;
+                    try
+                    {
+                        isMatch = query(item);
+                    }
+                    catch
+                    {
+                        tempStack.Push(item);
+                        throw;
+                    }
+
+                    if (isMatch)
+                    {
+                        // Found a matching object
+                        foundMatch = true;
+                        foundObject = item;
+                    }
+                    else
+                    {
+                        // Not a match, push to temp stack
+                        tempStack.Push(item);
+                    }
+                }
+            }
+            finally
+            {
+                // Push all the non-matching items back to the available stack
+                foreach (var item in tempStack)
+                {
+                    this.AvailableObjects.Push(item);
+                }
+            }
+
+            if (!foundMatch)
+            {
+                // No matching object was available (might have been taken by another thread)
+                statistics.IncrementPoolEmpty();
+                Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
+                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
+            }
+
+            ReleaseAvailableSlot();
+
+            // Add to active objects and return
+            if (this.ActiveObjects.TryAdd(foundObject, 0))
+            {
+                activeSlotCommitted = true;
+            }
+
+            statistics.IncrementRetrieved();
+            var activeCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.UpdatePeakIfHigher(activeCount);
+
+            Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable,
+                activeCount, AvailableObjects.Count);
+
+            return new PoolModel<T>(foundObject, this);
+        }
+        finally
+        {
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
             }
         }
-
-        // Push all the non-matching items back to the available stack
-        foreach (var item in tempStack)
-        {
-            this.AvailableObjects.Push(item);
-        }
-
-        if (!foundMatch)
-        {
-            // No matching object was available (might have been taken by another thread)
-            statistics.IncrementPoolEmpty();
-            Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
-            return ExtendedResult<PoolModel<T>, Error>.Err(Error.New(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
-        }
-
-        // Add to active objects and return
-        this.ActiveObjects.TryAdd(foundObject, 0);
-
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-
-        return new PoolModel<T>(foundObject, this);
     }
 
     /// <summary>
@@ -426,60 +550,93 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
             return ExtendedResult<Unit,Error>.Err(Error.New("Pool has been disposed"));
         }
 
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached, Configuration.MaxActiveObjects);
             return ExtendedResult<Unit,Error>.Err(Error.New(PoolConstants.Messages.CannotGetObjectActiveObjectsLimitMaxactiveReached));
         }
 
-        // Try to find and remove a matching object directly from the stack
-        T? foundObject = default;
-        bool foundMatch = false;
-
-        // Create a temporary stack to hold non-matching objects
-        var tempStack = new ConcurrentStack<T>();
-
-        // Pop items from available stack until we find a match or empty the stack
-        while (!foundMatch && this.AvailableObjects.TryPop(out var item))
+        var activeSlotCommitted = false;
+        try
         {
-            if (query(item))
+            // Try to find and remove a matching object directly from the stack
+            T? foundObject = default;
+            bool foundMatch = false;
+
+            // Create a temporary stack to hold non-matching objects
+            var tempStack = new ConcurrentStack<T>();
+
+            try
             {
-                // Found a matching object
-                foundMatch = true;
-                foundObject = item;
-                break; // Exit loop immediately
+                // Pop items from available stack until we find a match or empty the stack
+                while (!foundMatch && this.AvailableObjects.TryPop(out var item))
+                {
+                    bool isMatch;
+                    try
+                    {
+                        isMatch = query(item);
+                    }
+                    catch
+                    {
+                        tempStack.Push(item);
+                        throw;
+                    }
+
+                    if (isMatch)
+                    {
+                        // Found a matching object
+                        foundMatch = true;
+                        foundObject = item;
+                        break; // Exit loop immediately
+                    }
+
+                    // Not a match, push to temp stack
+                    tempStack.Push(item);
+                }
+            }
+            finally
+            {
+                // Push all the non-matching items back to the available stack in bulk
+                if (!tempStack.IsEmpty)
+                {
+                    // More efficient: Push range instead of individual pushes
+                    this.AvailableObjects.PushRange([.. tempStack]);
+                }
             }
 
-            // Not a match, push to temp stack
-            tempStack.Push(item);
-        }
+            if (!foundMatch)
+            {
+                Logger?.LogDebug(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread);
+                return ExtendedResult<Unit,Error>.Err(Error.New(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread));
+            }
 
-        // Push all the non-matching items back to the available stack in bulk
-        if (!tempStack.IsEmpty)
+            ReleaseAvailableSlot();
+
+            // Add to active objects and return
+            if (this.ActiveObjects.TryAdd(foundObject!, 0))
+            {
+                activeSlotCommitted = true;
+            }
+
+            // Update statistics atomically
+            statistics.IncrementRetrieved();
+            var activeCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = activeCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.UpdatePeakIfHigher(activeCount);
+
+            poolModel = new PoolModel<T>(foundObject!, this);
+            Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable,
+                activeCount, AvailableObjects.Count);
+            return ExtendedResult<Unit,Error>.Ok(Unit.Value);
+        }
+        finally
         {
-            // More efficient: Push range instead of individual pushes
-            this.AvailableObjects.PushRange([.. tempStack]);
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
+            }
         }
-
-        if (!foundMatch)
-        {
-            Logger?.LogDebug(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread);
-            return ExtendedResult<Unit,Error>.Err(Error.New(PoolConstants.Messages.NoMatchingObjectAvailableRaceConditionTakenByAnotherThread));
-        }
-
-        // Add to active objects and return
-        this.ActiveObjects.TryAdd(foundObject!, 0);
-
-        // Update statistics atomically
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        poolModel = new PoolModel<T>(foundObject!, this);
-        Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedSuccessfullyActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-        return ExtendedResult<Unit,Error>.Ok(Unit.Value);
     }
 
     /// <summary>
@@ -815,6 +972,8 @@ public class QueryableObjectPool<T>: IQueryableObjectPool<T>, IPoolHealth, IPool
 
             AvailableObjects.Clear();
             ActiveObjects.Clear();
+            Volatile.Write(ref _availableCount, 0);
+            Volatile.Write(ref _activeCount, 0);
 
             _availabilitySignal.Dispose();
             Disposed = true;

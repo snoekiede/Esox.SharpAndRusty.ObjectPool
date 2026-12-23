@@ -198,6 +198,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 // Remove from available stack
                 if (AvailableObjects.TryPop(out var removed) && EqualityComparer<T>.Default.Equals(removed, obj))
                 {
+                    ReleaseAvailableSlot();
                     Logger?.LogDebug("Evicted object from pool");
 
                     // Execute dispose hook if object will be disposed
@@ -264,89 +265,111 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
     private ExtendedResult<PoolModel<T>, Error> GetObjectInternal()
     {
-        if (this.ActiveObjects.Count >= Configuration.MaxActiveObjects)
+        if (!TryReserveActiveSlot())
         {
             return Error.New(String.Format(PoolConstants.Messages.MaxActiveLimitFormat,
                 Configuration.MaxActiveObjects));
         }
 
-        T? result;
-        bool found = false;
-
-        while (this.AvailableObjects.TryPop(out result))
+        var activeSlotCommitted = false;
+        try
         {
-            if (_evictionManager is not null && _evictionManager.ShouldEvict(result))
+            T? result;
+            bool found = false;
+
+            while (this.AvailableObjects.TryPop(out result))
             {
-                Logger?.LogDebug("Object expired, trying to evict");
+                ReleaseAvailableSlot();
 
-                _lifecycleHookManager?.ExecuteOnEvict(result, EvictionReason.TimeToLive);
-
-                _evictionManager.UntrackObject(result);
-
-                if (Configuration.EvictionConfiguration?.DisposeEvictedObjects == true && result is IDisposable disposable)
+                if (_evictionManager is not null && _evictionManager.ShouldEvict(result))
                 {
-                    try
+                    Logger?.LogDebug("Object expired, trying to evict");
+
+                    _lifecycleHookManager?.ExecuteOnEvict(result, EvictionReason.TimeToLive);
+
+                    _evictionManager.UntrackObject(result);
+
+                    if (Configuration.EvictionConfiguration?.DisposeEvictedObjects == true && result is IDisposable disposable)
                     {
-                        _lifecycleHookManager?.ExecuteOnDispose(result);
-                        disposable.Dispose();
+                        try
+                        {
+                            _lifecycleHookManager?.ExecuteOnDispose(result);
+                            disposable.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger?.LogError(ex, "Error disposing object");
+                        }
                     }
-                    catch (Exception ex)
-                    {
-                        Logger?.LogError(ex, "Error disposing object");
-                    }
+
+                    continue;
                 }
 
-                continue;
+                found = true;
+                break;
             }
 
-            found = true;
-            break;
-        }
+            if (found && result is not null)
+            {
+                _evictionManager?.RecordAccess(result);
 
-        if (found && result is not null)
-        {
-            this.ActiveObjects.TryAdd(result, 0);
-            _evictionManager?.RecordAccess(result);
+                _lifecycleHookManager?.ExecuteOnAcquire(result);
 
-            _lifecycleHookManager?.ExecuteOnAcquire(result);
+                if (this.ActiveObjects.TryAdd(result, 0))
+                {
+                    activeSlotCommitted = true;
+                }
+
+                statistics.IncrementRetrieved();
+                var activeCount = this.ActiveObjects.Count;
+                statistics.CurrentActiveObjects = activeCount;
+                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+                statistics.UpdatePeakIfHigher(activeCount);
+                return new PoolModel<T>(result, this);
+            }
+
+            if (this._factory is null)
+            {
+                statistics.IncrementPoolEmpty();
+                Logger?.LogWarning(PoolConstants.Messages.CannotCreateObject);
+                return Error.New(PoolConstants.Messages.CannotCreateObject);
+            }
+
+            T? newObject = this._factory.Invoke();
+
+            _lifecycleHookManager?.ExecuteOnCreate(newObject);
+
+            // Track the new object for eviction
+            _evictionManager?.TrackObject(newObject);
+            _evictionManager?.RecordAccess(newObject);
+
+            // Execute acquire hook
+            _lifecycleHookManager?.ExecuteOnAcquire(newObject);
+
+            // Add directly to active objects without pushing to available first
+            if (this.ActiveObjects.TryAdd(newObject, 0))
+            {
+                activeSlotCommitted = true;
+            }
 
             statistics.IncrementRetrieved();
-            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            var newActiveCount = this.ActiveObjects.Count;
+            statistics.CurrentActiveObjects = newActiveCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-            return new PoolModel<T>(result, this);
+            statistics.UpdatePeakIfHigher(newActiveCount);
 
+            Logger?.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}",
+                newActiveCount, AvailableObjects.Count);
+
+            return new PoolModel<T>(newObject, this);
         }
-
-        if (this._factory is null)
+        finally
         {
-            statistics.IncrementPoolEmpty();
-            Logger?.LogWarning(PoolConstants.Messages.CannotCreateObject);
-            return Error.New(PoolConstants.Messages.CannotCreateObject);
+            if (!activeSlotCommitted)
+            {
+                ReleaseActiveSlot();
+            }
         }
-
-        T? newObject = this._factory.Invoke();
-
-        _lifecycleHookManager?.ExecuteOnCreate(newObject);
-
-        // Track the new object for eviction
-        _evictionManager?.TrackObject(newObject);
-        _evictionManager?.RecordAccess(newObject);
-
-        // Execute acquire hook
-        _lifecycleHookManager?.ExecuteOnAcquire(newObject);
-
-        // Add directly to active objects without pushing to available first
-        this.ActiveObjects.TryAdd(newObject, 0);
-        statistics.IncrementRetrieved();
-        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-        statistics.UpdatePeakIfHigher(statistics.CurrentActiveObjects);
-
-        Logger?.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}",
-            ActiveObjects.Count, AvailableObjects.Count);
-
-        return new PoolModel<T>(newObject, this);
     }
 
 
@@ -360,7 +383,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// <summary>
     /// Returns an object to the pool
     /// </summary>
-    public new ExtendedResult<Unit, Error> ReturnObject(PoolModel<T> obj)
+    public override ExtendedResult<Unit, Error> ReturnObject(PoolModel<T> obj)
     {
         if (Disposed)
         {
@@ -374,6 +397,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return Error.New(PoolConstants.Messages.ObjectNotInPool);
         }
+
+        ReleaseActiveSlot();
 
         _lifecycleHookManager?.ExecuteOnReturn(unwrapped);
 
@@ -402,8 +427,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             }
         }
 
-        // Check if we're exceeding pool size limit
-        if (this.AvailableObjects.Count >= Configuration.MaxPoolSize)
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             statistics.IncrementReturned();
@@ -427,6 +452,116 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         
         return Unit.Value;
 
+    }
+
+    /// <summary>
+    /// Asynchronously returns an object to the pool with async lifecycle hook, async validation, and eviction tracking support.
+    /// </summary>
+    public override async ValueTask<ExtendedResult<Unit, Error>> ReturnObjectAsync(PoolModel<T> obj)
+    {
+        if (Disposed)
+        {
+            return Error.New("Object has been disposed");
+        }
+
+        var unwrapped = obj.Unwrap();
+
+        if (!this.ActiveObjects.TryRemove(unwrapped, out _))
+        {
+            Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
+            return Error.New(PoolConstants.Messages.ObjectNotInPool);
+        }
+
+        ReleaseActiveSlot();
+
+        if (_lifecycleHookManager is not null)
+        {
+            await _lifecycleHookManager.ExecuteOnReturnAsync(unwrapped).ConfigureAwait(false);
+        }
+
+        // Async validation takes precedence
+        if (Configuration is { ValidateOnReturn: true, AsyncValidationFunction: not null })
+        {
+            ExtendedResult<Unit, Error> isValid;
+            try
+            {
+                isValid = await Configuration.AsyncValidationFunction(unwrapped).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "Async validation function threw; discarding object");
+                isValid = ExtendedResult<Unit, Error>.Err(Error.New("Async validation function threw; discarding object"));
+            }
+
+            if (isValid.IsFailure)
+            {
+                Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
+                statistics.IncrementReturned();
+                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+
+                if (Configuration.UseAsyncDisposal)
+                {
+                    await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
+                }
+                return Error.New(PoolConstants.Messages.ValidationFailed);
+            }
+        }
+        // Fall back to sync validation if no async validation
+        else if (Configuration is { ValidateOnReturn: true, ValidationFunction: not null })
+        {
+            ExtendedResult<Unit, Error> valid;
+            try
+            {
+                valid = Configuration.ValidationFunction(unwrapped);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "Validation function threw; discarding object");
+                valid = ExtendedResult<Unit, Error>.Err(Error.New("Validation function threw; discarding object"));
+            }
+
+            if (valid.IsFailure)
+            {
+                Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
+                _lifecycleHookManager?.ExecuteOnValidationFailed(unwrapped);
+                statistics.IncrementReturned();
+                statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+
+                if (Configuration.UseAsyncDisposal)
+                {
+                    await DisposeObjectAsync(unwrapped).ConfigureAwait(false);
+                }
+                return Error.New(PoolConstants.Messages.ValidationFailed);
+            }
+        }
+
+        // Atomically reserve an available slot to enforce MaxPoolSize
+        if (!TryReserveAvailableSlot())
+        {
+            Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Error.New(PoolConstants.Messages.PoolAtMaxSize);
+        }
+
+        // Record return for eviction tracking
+        _evictionManager?.RecordReturn(unwrapped);
+
+        this.AvailableObjects.Push(unwrapped);
+        _availabilitySignal.Release();
+
+        statistics.IncrementReturned();
+        statistics.CurrentActiveObjects = this.ActiveObjects.Count;
+        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+
+        Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
+            ActiveObjects.Count, AvailableObjects.Count);
+
+        return Unit.Value;
     }
 
     /// <summary>
@@ -541,6 +676,15 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
                     foreach (var newObj in results.Where(o => o != null))
                     {
+                        if (!TryReserveAvailableSlot())
+                        {
+                            if (newObj is IDisposable disposable)
+                            {
+                                disposable.Dispose();
+                            }
+                            continue;
+                        }
+
                         AvailableObjects.Push(newObj!);
                         _evictionManager?.TrackObject(newObj!);
                         _warmupStatus.ObjectsCreated++;

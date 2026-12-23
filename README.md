@@ -1,6 +1,6 @@
 # Esox.SharpAndRusty.ObjectPool
 
-A thread-safe, production-ready generic object pool for **.NET 8, .NET 9, and .NET 10** built on a Result-based API (no unexpected exceptions from pool operations). Supports dependency injection, circuit breaking, eviction, lifecycle hooks, OpenTelemetry metrics, health checks, scoped pools, pooling policies, and automatic warm-up.
+A thread-safe, production-ready generic object pool for **.NET 8, .NET 9, .NET 10, and .NET 11** built on a Result-based API (no unexpected exceptions from pool operations). Supports dependency injection, circuit breaking, eviction, lifecycle hooks, OpenTelemetry metrics, health checks, scoped pools, pooling policies, and automatic warm-up.
 
 > ⚠️ **Disclaimer** — see [Disclaimer](#disclaimer) at the bottom of this file.
 
@@ -34,7 +34,7 @@ A thread-safe, production-ready generic object pool for **.NET 8, .NET 9, and .N
 dotnet add package Esox.SharpAndRusty.ObjectPool
 ```
 
-Targets: `net8.0` · `net9.0` · `net10.0`
+Targets: `net8.0` · `net9.0` · `net10.0` · `net11.0`
 
 ---
 
