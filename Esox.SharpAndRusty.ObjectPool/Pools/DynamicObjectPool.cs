@@ -279,7 +279,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (Disposed)
         {
-            return Error.New("Object has been disposed");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
         }
 
         if (_circuitBreaker is not null)
@@ -290,12 +290,12 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             }
             catch (CircuitBreakerOpenException)
             {
-                return Error.New("Circuit breaker is open");
+                return PoolErrorExtensions.Create(PoolErrorKind.CircuitBreakerOpen, "Circuit breaker is open");
             }
             catch (Exception ex)
             {
                 Logger?.LogError(ex, "Error creating new object");
-                return Error.New(PoolConstants.Messages.CannotCreateObject);
+                return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, PoolConstants.Messages.CannotCreateObject);
             }
         }
 
@@ -306,7 +306,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         catch (Exception ex)
         {
             Logger?.LogError(ex, "Error creating new object");
-            return Error.New(PoolConstants.Messages.CannotCreateObject);
+            return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, PoolConstants.Messages.CannotCreateObject);
         }
     }
 
@@ -314,8 +314,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (!TryReserveActiveSlot())
         {
-            return Error.New(String.Format(PoolConstants.Messages.MaxActiveLimitFormat,
-                Configuration.MaxActiveObjects));
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached,
+                string.Format(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects));
         }
 
         var activeSlotCommitted = false;
@@ -362,7 +362,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 statistics.IncrementPoolEmpty();
                 Logger?.LogWarning(PoolConstants.Messages.CannotCreateObject);
-                return Error.New(PoolConstants.Messages.CannotCreateObject);
+                return PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.CannotCreateObject);
             }
 
             T? newObject = this._factory.Invoke();
@@ -417,14 +417,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (Disposed)
         {
-            return Error.New("Object has been disposed");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
         }
 
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-            return Error.New(PoolConstants.Messages.ObjectNotInPool);
+            return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
@@ -442,18 +442,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit, Error>.Err(Error.New(PoolConstants.Messages.ValidationFailed));
+                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed));
             }
 
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 RetireObject(unwrapped, ObjectRetirementReason.ValidationFailed);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
 
@@ -462,18 +462,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             RetireObject(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded);
-            SignalAvailability();
+            SignalOnReturn();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return Error.New(PoolConstants.Messages.PoolAtMaxSize);
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
         }
 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        SignalAvailability();
+        SignalOnReturn();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
@@ -493,14 +493,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (Disposed)
         {
-            return Error.New("Object has been disposed");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
         }
 
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-            return Error.New(PoolConstants.Messages.ObjectNotInPool);
+            return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
@@ -521,18 +521,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Async validation function threw; discarding object");
-                isValid = ExtendedResult<Unit, Error>.Err(Error.New("Async validation function threw; discarding object"));
+                isValid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Async validation function threw; discarding object"));
             }
 
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
         // Fall back to sync validation if no async validation
@@ -546,18 +546,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit, Error>.Err(Error.New("Validation function threw; discarding object"));
+                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Validation function threw; discarding object"));
             }
 
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
 
@@ -566,18 +566,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
-            SignalAvailability();
+            SignalOnReturn();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return Error.New(PoolConstants.Messages.PoolAtMaxSize);
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
         }
 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        SignalAvailability();
+        SignalOnReturn();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;

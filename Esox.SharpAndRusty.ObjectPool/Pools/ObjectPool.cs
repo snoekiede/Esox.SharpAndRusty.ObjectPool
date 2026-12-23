@@ -91,6 +91,14 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <param name="configuration">Pool configuration options</param>
     /// <param name="logger">Logger instance</param>
     public ObjectPool(IEnumerable<T> initialObjects, PoolConfiguration<T>? configuration, ILogger<ObjectPool<T>>? logger = null)
+        : this(initialObjects, configuration, (ILogger?)logger)
+    {
+    }
+
+    /// <summary>
+    /// Protected constructor allowing derived pools to supply a typed <see cref="ILogger"/>.
+    /// </summary>
+    protected ObjectPool(IEnumerable<T> initialObjects, PoolConfiguration<T>? configuration, ILogger? logger)
     {
         this.Configuration = configuration ?? new PoolConfiguration<T>();
         this.Logger = logger;
@@ -221,6 +229,23 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Signals waiting callers when an object or active slot is returned.
+    /// Derived pools (such as <see cref="QueryableObjectPool{T}"/>) can override to wake all waiters.
+    /// </summary>
+    protected virtual void SignalOnReturn()
+    {
+        SignalAvailability();
+    }
+
+    /// <summary>
+    /// Enqueues a waiter on the shared availability waiter queue.
+    /// </summary>
+    internal AsyncWaiterQueue.WaiterRegistration EnqueueAvailabilityWaiter()
+    {
+        return _availabilityWaiters.Enqueue();
+    }
+
+    /// <summary>
     /// Returns an object from the pool. If no objects are available, an exception is thrown.
     /// </summary>
     /// <returns>A PoolModel object</returns>
@@ -228,15 +253,15 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         if (Disposed)
         {
-            return Error.New("ObjectPool has been disposed.");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
         }
 
         Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolAvailableCount, AvailableObjects.Count);
 
         if (!TryReserveActiveSlot())
         {
-            return Error.New(string.Format(PoolConstants.Messages.MaxActiveLimitFormat,
-                Configuration.MaxActiveObjects));
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached,
+                string.Format(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects));
         }
 
         var activeSlotCommitted = false;
@@ -247,7 +272,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 statistics.IncrementPoolEmpty();
                 Logger?.LogWarning(PoolConstants.Messages.PoolEmpty);
 
-                return Error.New(PoolConstants.Messages.NoObjectsAvailable);
+                return PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.NoObjectsAvailable);
             }
 
             ReleaseAvailableSlot();
@@ -287,14 +312,14 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         if (Disposed)
         {
-            return Error.New("ObjectPool has been disposed.");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
         }
 
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-            return Error.New(PoolConstants.Messages.ObjectNotInPool);
+            return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
@@ -307,18 +332,18 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit,Error>.Err(Error.New("Validation function threw; discarding object"));
+                valid = ExtendedResult<Unit,Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Validation function threw; discarding object"));
             }
 
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 RetireObject(unwrapped, ObjectRetirementReason.ValidationFailed);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
 
@@ -327,15 +352,15 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             RetireObject(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded);
-            SignalAvailability();
+            SignalOnReturn();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return Error.New(PoolConstants.Messages.PoolAtMaxSize);
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
         }
 
         this.AvailableObjects.Push(unwrapped);
-        SignalAvailability();
+        SignalOnReturn();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
@@ -354,14 +379,14 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         if (Disposed)
         {
-            return Error.New("Object is disposed");
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object is disposed");
         }
 
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-            return Error.New(PoolConstants.Messages.ObjectNotInPool);
+            return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
@@ -377,18 +402,18 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Async validation function threw; discarding object");
-                isValid = ExtendedResult<Unit, Error>.Err(Error.New("Async validation function threw; discarding object"));
+                isValid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Async validation function threw; discarding object"));
             }
 
             if (isValid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
         // Fall back to sync validation if no async validation
@@ -399,18 +424,18 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit, Error>.Err(Error.New("Validation function threw; discarding object"));
+                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Validation function threw; discarding object"));
             }
 
             if (valid.IsFailure)
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalAvailability();
+                SignalOnReturn();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return Error.New(PoolConstants.Messages.ValidationFailed);
+                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
             }
         }
 
@@ -419,15 +444,15 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
-            SignalAvailability();
+            SignalOnReturn();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return Error.New(PoolConstants.Messages.PoolAtMaxSize);
+            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
         }
 
         this.AvailableObjects.Push(unwrapped);
-        SignalAvailability();
+        SignalOnReturn();
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
@@ -545,18 +570,25 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     {
         if (Disposed)
         {
-            return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("ObjectPool has been disposed"));
+            return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
         }
 
         var effectiveTimeout = timeout == TimeSpan.Zero ? Configuration.DefaultTimeout : timeout;
 
         Logger?.LogDebug("Starting async object retrieval with timeout: {Timeout}", effectiveTimeout);
         var poolModel = GetObject();
-        // Try once without waiting before entering the semaphore loop.
+        // Try once without waiting before entering the waiter loop.
         if (poolModel.IsSuccess)
         {
             Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
-            return poolModel;  
+            return poolModel;
+        }
+
+        // Only wait for transient availability failures (Exhausted, CapacityReached);
+        // return terminal/non-retryable errors (e.g. CircuitBreakerOpen, FactoryFailure, Disposed) immediately.
+        if (poolModel.TryGetError(out var initialError) && !initialError.IsRetryableInAsyncWait())
+        {
+            return poolModel;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -566,7 +598,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             if (Disposed)
             {
-                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("ObjectPool has been disposed"));
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
             }
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
@@ -577,6 +609,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             {
                 waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
+                return poolModel;
+            }
+
+            if (poolModel.TryGetError(out var retryError) && !retryError.IsRetryableInAsyncWait())
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 return poolModel;
             }
 
@@ -598,12 +636,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 }
                 // Inner timeout CTS fired.
                 Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
-                return Error.New(string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+                return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
             }
 
             if (!signalled)
             {
-                return ExtendedResult<PoolModel<T>, Error>.Err(Error.New("ObjectPool has been disposed"));
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -611,6 +649,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (poolModel.IsSuccess)
             {
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
+                return poolModel;
+            }
+
+            if (poolModel.TryGetError(out var postWaitError) && !postWaitError.IsRetryableInAsyncWait())
+            {
                 return poolModel;
             }
             // Another thread consumed the object; loop and re-enqueue.
@@ -622,7 +665,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <summary>
     /// Export metrics with tags/labels for dimensional monitoring
     /// </summary>
-    public Dictionary<string, object> ExportMetrics(Dictionary<string, string>? tags = null)
+    public virtual Dictionary<string, object> ExportMetrics(Dictionary<string, string>? tags = null)
     {
         var metrics = new Dictionary<string, object>
         {
