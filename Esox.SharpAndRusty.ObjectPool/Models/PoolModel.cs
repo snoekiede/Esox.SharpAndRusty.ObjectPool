@@ -64,6 +64,7 @@ public sealed class PoolModel<T> : IDisposable
         value = _value;
         leaseId = _leaseId;
         Volatile.Write(ref _disposed, 1);
+        GC.SuppressFinalize(this);
         return true;
     }
 
@@ -83,6 +84,29 @@ public sealed class PoolModel<T> : IDisposable
     /// as explicit <see cref="IObjectPool{T}.ReturnObject"/> and <see cref="IObjectPool{T}.ReturnObjectAsync"/> calls.
     /// </summary>
     public void Dispose()
+    {
+        DisposeInternal();
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Finalizer safety net for abandoned leases whose holders never called <see cref="Dispose"/>,
+    /// <see cref="IObjectPool{T}.ReturnObject"/>, or <see cref="IObjectPool{T}.ReturnObjectAsync"/>.
+    /// Safely returns or retires the leased object without throwing on the finalizer thread.
+    /// </summary>
+    ~PoolModel()
+    {
+        try
+        {
+            DisposeInternal();
+        }
+        catch
+        {
+            // Never allow exceptions to escape the finalizer thread.
+        }
+    }
+
+    private void DisposeInternal()
     {
         if (Interlocked.CompareExchange(ref _disposeGuard, 1, 0) != 0)
         {

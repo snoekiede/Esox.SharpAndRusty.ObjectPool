@@ -1,6 +1,7 @@
 ﻿using System.Collections.Concurrent;
 using Esox.SharpAndRusty.ObjectPool.Constants;
 using Esox.SharpAndRusty.ObjectPool.Interfaces;
+using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.Types;
 using Microsoft.Extensions.Logging;
@@ -72,7 +73,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     /// <returns>an object from the pool</returns>
     public ExtendedResult<PoolModel<T>, Error> GetObject(Func<T, bool> query)
     {
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, $"ObjectDisposedException: {nameof(QueryableObjectPool<>)}");
         }
@@ -92,7 +93,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     {
         poolModel = null;
 
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return ExtendedResult<Unit, Error>.Err(
                 PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed"));
@@ -123,7 +124,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
         TimeSpan timeout = default,
         CancellationToken cancellationToken = default)
     {
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Already disposed");
         }
@@ -149,7 +150,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
         while (true)
         {
-            if (Disposed)
+            if (IsShuttingDownOrDisposed)
             {
                 return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Already disposed");
             }
@@ -226,6 +227,11 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
     private ExtendedResult<PoolModel<T>, Error> AcquireMatchingInternal(Func<T, bool> query, bool incrementPoolEmptyOnMiss)
     {
+        if (IsShuttingDownOrDisposed)
+        {
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+        }
+
         if (!TryReserveActiveSlot())
         {
             Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
@@ -236,6 +242,11 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
         var activeSlotCommitted = false;
         try
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+            }
+
             T? foundObject = default;
             var foundMatch = false;
             var tempStack = new ConcurrentStack<T>();
@@ -271,10 +282,20 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 {
                     this.AvailableObjects.PushRange([.. tempStack]);
                 }
+
+                if (IsShuttingDownOrDisposed)
+                {
+                    DrainAvailableObjects();
+                }
             }
 
             if (!foundMatch)
             {
+                if (IsShuttingDownOrDisposed)
+                {
+                    return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+                }
+
                 if (incrementPoolEmptyOnMiss)
                 {
                     statistics.IncrementPoolEmpty();
@@ -287,10 +308,29 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
             ReleaseAvailableSlot();
 
-            if (TryRegisterActiveLease(foundObject!, out var leaseId))
+            if (IsShuttingDownOrDisposed)
             {
-                activeSlotCommitted = true;
+                RetireObject(foundObject!, ObjectRetirementReason.PoolShutdown);
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
             }
+
+            if (!TryRegisterActiveLease(foundObject!, out var leaseId))
+            {
+                return PoolErrorExtensions.Create(
+                    PoolErrorKind.DuplicateResource,
+                    "Resource instance is already actively leased.");
+            }
+
+            if (IsShuttingDownOrDisposed)
+            {
+                if (TryRemoveActiveLease(foundObject!, leaseId))
+                {
+                    RetireObject(foundObject!, ObjectRetirementReason.PoolShutdown);
+                }
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+            }
+
+            activeSlotCommitted = true;
 
             statistics.IncrementRetrieved();
             var activeCount = ActiveLeaseCount;

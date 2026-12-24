@@ -327,15 +327,26 @@ public class LeaseExclusivityTests
         Assert.False(healthy.IsDisposed);
         Assert.Equal(1, pool.AvailableObjectCount);
 
-        // Also verify two active value-equal disposable records are both disposed on shutdown
-        var active1 = pool.GetObject().Unwrap().Unwrap();
-        var active2 = pool.GetObject().Unwrap().Unwrap();
+        // Also verify two active value-equal disposable records remain undisposed during shutdown
+        // and are each retired independently when their leases are returned.
+        var lease1 = pool.GetObject().Unwrap();
+        var lease2 = pool.GetObject().Unwrap();
+        var active1 = lease1.Unwrap();
+        var active2 = lease2.Unwrap();
         Assert.Same(healthy, active1);
         Assert.NotSame(active1, active2);
 
         pool.Dispose();
 
+        Assert.False(active1.IsDisposed);
+        Assert.False(active2.IsDisposed);
+
+        lease1.Dispose();
         Assert.True(active1.IsDisposed);
+        Assert.False(active2.IsDisposed);
+
+        lease2.Dispose();
         Assert.True(active2.IsDisposed);
+        Assert.Equal(0, pool.AvailableObjectCount);
     }
 }

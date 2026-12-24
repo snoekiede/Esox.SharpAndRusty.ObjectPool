@@ -52,6 +52,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly ConcurrentDictionary<long, T> _activeLeases = new();
 
     /// <summary>
+    /// Tracks all reference-type instances currently owned by the pool across their entire lifecycle
+    /// (available, actively leased, validating, returning, or retiring). Null for value types.
+    /// </summary>
+    private readonly ConcurrentDictionary<T, byte>? _ownedReferences;
+
+    /// <summary>
     /// Gets the current number of active leases in the pool.
     /// </summary>
     protected int ActiveLeaseCount => _activeLeases.Count;
@@ -72,7 +78,45 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private int _availableCount;
 
     /// <summary>
-    /// Flag to track if the pool has been disposed. Volatile ensures cross-thread visibility.
+    /// Explicit atomic lifecycle state (<see cref="PoolLifecycleState"/>).
+    /// Transitions monotonically: Running (0) -> Disposing (1) -> Disposed (2).
+    /// </summary>
+    private int _lifecycleState = (int)PoolLifecycleState.Running;
+
+    /// <summary>
+    /// Signals completion of the primary shutdown sequence so concurrent <see cref="DisposeAsync"/> callers
+    /// can asynchronously await shutdown completion without busy waiting.
+    /// </summary>
+    private readonly TaskCompletionSource _shutdownCompletedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Signals completion of synchronous shutdown for concurrent <see cref="Dispose()"/> callers
+    /// without introducing sync-over-async deadlocks.
+    /// </summary>
+    private readonly ManualResetEventSlim _shutdownSyncCompletedEvent = new(false);
+
+    /// <summary>
+    /// Tracks whether the primary shutdown caller is asynchronous (1) or synchronous (0).
+    /// </summary>
+    private int _shutdownInitiatedAsync;
+
+    /// <summary>
+    /// Managed thread ID of the synchronous shutdown initiator, used to avoid re-entrant self-deadlock.
+    /// </summary>
+    private int _shutdownThreadId = -1;
+
+    /// <summary>
+    /// Gets the current internal lifecycle state of the pool.
+    /// </summary>
+    internal PoolLifecycleState LifecycleState => (PoolLifecycleState)Volatile.Read(ref _lifecycleState);
+
+    /// <summary>
+    /// Returns <c>true</c> once shutdown has started (<see cref="PoolLifecycleState.Disposing"/> or <see cref="PoolLifecycleState.Disposed"/>).
+    /// </summary>
+    protected bool IsShuttingDownOrDisposed => Volatile.Read(ref _lifecycleState) != (int)PoolLifecycleState.Running;
+
+    /// <summary>
+    /// Flag to track if the pool has started shutting down or been disposed. Volatile ensures cross-thread visibility.
     /// </summary>
     protected volatile bool Disposed;
 
@@ -105,11 +149,27 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         this.ActiveObjects = !typeof(T).IsValueType
             ? new ConcurrentDictionary<T, byte>(ReferenceEqualityComparer<T>.Instance)
             : new ConcurrentDictionary<T, byte>();
+        this._ownedReferences = !typeof(T).IsValueType
+            ? new ConcurrentDictionary<T, byte>(ReferenceEqualityComparer<T>.Instance)
+            : null;
         var collection = initialObjects.ToList();
         if (collection.Count > this.Configuration.MaxPoolSize)
         {
             throw new ArgumentException(string.Format(PoolConstants.Messages.InitialObjectsExceedMaxFormat,
                 collection.Count, this.Configuration.MaxPoolSize));
+        }
+
+        if (this._ownedReferences is not null)
+        {
+            foreach (var item in collection)
+            {
+                if (!this._ownedReferences.TryAdd(item, 0))
+                {
+                    throw new ArgumentException(
+                        "Initial objects collection contains duplicate reference instances. Each pooled reference instance must be unique.",
+                        nameof(initialObjects));
+                }
+            }
         }
 
         this.AvailableObjects = new ConcurrentStack<T>(collection);
@@ -174,18 +234,51 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Registers an acquired object with a unique lease identity.
+    /// Atomically claims pool-wide ownership of a reference-type instance.
+    /// Always returns <c>true</c> for value types.
+    /// </summary>
+    protected bool TryClaimReferenceOwnership(T item)
+    {
+        return _ownedReferences is null || _ownedReferences.TryAdd(item, 0);
+    }
+
+    /// <summary>
+    /// Releases pool-wide ownership of a retired reference-type instance so it is not retained in memory.
+    /// </summary>
+    protected void ReleaseReferenceOwnership(T item)
+    {
+        _ownedReferences?.TryRemove(item, out _);
+    }
+
+    /// <summary>
+    /// Registers an acquired object with a unique lease identity and enforces exclusive active
+    /// ownership for reference-type instances.
     /// </summary>
     protected bool TryRegisterActiveLease(T item, out long leaseId)
     {
-        leaseId = Interlocked.Increment(ref _nextLeaseId);
-        if (!_activeLeases.TryAdd(leaseId, item))
+        if (!typeof(T).IsValueType && !this.ActiveObjects.TryAdd(item, 0))
         {
             leaseId = 0;
             return false;
         }
 
-        this.ActiveObjects.TryAdd(item, 0);
+        leaseId = Interlocked.Increment(ref _nextLeaseId);
+        if (!_activeLeases.TryAdd(leaseId, item))
+        {
+            if (!typeof(T).IsValueType)
+            {
+                this.ActiveObjects.TryRemove(item, out _);
+            }
+
+            leaseId = 0;
+            return false;
+        }
+
+        if (typeof(T).IsValueType)
+        {
+            this.ActiveObjects.TryAdd(item, 0);
+        }
+
         return true;
     }
 
@@ -251,7 +344,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <returns>A PoolModel object</returns>
     public virtual ExtendedResult<PoolModel<T>,Error> GetObject()
     {
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
         }
@@ -267,6 +360,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         var activeSlotCommitted = false;
         try
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
+            }
+
             if (!this.AvailableObjects.TryPop(out var result))
             {
                 statistics.IncrementPoolEmpty();
@@ -277,10 +375,30 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             ReleaseAvailableSlot();
 
-            if (TryRegisterActiveLease(result, out var leaseId))
+            if (IsShuttingDownOrDisposed)
             {
-                activeSlotCommitted = true;
+                RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
             }
+
+            if (!TryRegisterActiveLease(result, out var leaseId))
+            {
+                return PoolErrorExtensions.Create(
+                    PoolErrorKind.DuplicateResource,
+                    "Resource instance is already actively leased.");
+            }
+
+            // Re-check after registering the lease so no acquisition can succeed once shutdown begins.
+            if (IsShuttingDownOrDisposed)
+            {
+                if (TryRemoveActiveLease(result, leaseId))
+                {
+                    RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                }
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
+            }
+
+            activeSlotCommitted = true;
 
             statistics.IncrementRetrieved();
             var activeCount = ActiveLeaseCount;
@@ -310,19 +428,29 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <param name="obj">The object to be returned</param>
     public virtual ExtendedResult<Unit,Error> ReturnObject(PoolModel<T> obj)
     {
-        if (Disposed)
-        {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
-        }
-
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
+            }
+
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
+
+        // Outstanding lease returned during or after shutdown: retire it instead of reintroducing it to the pool.
+        if (IsShuttingDownOrDisposed)
+        {
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
 
         // Validate object if configured
         if (Configuration is { ValidateOnReturn: true, ValidationFunction: not null })
@@ -347,6 +475,16 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
         }
 
+        // Re-check after validation in case shutdown began while validation was executing.
+        if (IsShuttingDownOrDisposed)
+        {
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
+
         // Atomically reserve an available slot to enforce MaxPoolSize
         if (!TryReserveAvailableSlot())
         {
@@ -360,14 +498,21 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
 
         this.AvailableObjects.Push(unwrapped);
-        SignalOnReturn();
+        if (IsShuttingDownOrDisposed)
+        {
+            DrainAvailableObjects();
+        }
+        else
+        {
+            SignalOnReturn();
+        }
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
+            ActiveLeaseCount, AvailableObjects.Count);
         return Unit.Value;
     }
 
@@ -377,19 +522,29 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <param name="obj">The object to be returned</param>
     public virtual async ValueTask<ExtendedResult<Unit, Error>> ReturnObjectAsync(PoolModel<T> obj)
     {
-        if (Disposed)
-        {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object is disposed");
-        }
-
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
+            }
+
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
 
         ReleaseActiveSlot();
+
+        // Outstanding lease returned during or after shutdown: retire it asynchronously instead of reintroducing it to the pool.
+        if (IsShuttingDownOrDisposed)
+        {
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
 
         // Async validation takes precedence
         if (Configuration is { ValidateOnReturn: true, AsyncValidationFunction: not null })
@@ -439,6 +594,16 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
         }
 
+        // Re-check after validation in case shutdown began while async validation was awaiting.
+        if (IsShuttingDownOrDisposed)
+        {
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
+
         // Atomically reserve an available slot to enforce MaxPoolSize
         if (!TryReserveAvailableSlot())
         {
@@ -452,14 +617,21 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
 
         this.AvailableObjects.Push(unwrapped);
-        SignalOnReturn();
+        if (IsShuttingDownOrDisposed)
+        {
+            await DrainAvailableObjectsAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            SignalOnReturn();
+        }
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
+            ActiveLeaseCount, AvailableObjects.Count);
         return Unit.Value;
     }
 
@@ -568,7 +740,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <returns>A poolmodel</returns>
     public async Task<ExtendedResult<PoolModel<T>, Error>> GetObjectAsync(TimeSpan timeout = default, CancellationToken cancellationToken = default)
     {
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
         }
@@ -596,7 +768,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         while (true)
         {
-            if (Disposed)
+            if (IsShuttingDownOrDisposed)
             {
                 return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
             }
@@ -747,58 +919,174 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     #region IDisposable and IAsyncDisposable Implementation
 
     /// <summary>
-    /// Asynchronously disposes the object pool and all pooled objects.
-    /// Prefers IAsyncDisposable over IDisposable when available.
+    /// Atomically transitions the pool from <see cref="PoolLifecycleState.Running"/> to <see cref="PoolLifecycleState.Disposing"/>.
+    /// Returns <c>true</c> for the single caller that initiates shutdown; <c>false</c> for all subsequent or concurrent callers.
+    /// </summary>
+    private bool TryBeginShutdown(bool isAsync)
+    {
+        if (Interlocked.CompareExchange(
+                ref _lifecycleState,
+                (int)PoolLifecycleState.Disposing,
+                (int)PoolLifecycleState.Running) != (int)PoolLifecycleState.Running)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _shutdownInitiatedAsync, isAsync ? 1 : 0);
+        if (!isAsync)
+        {
+            Volatile.Write(ref _shutdownThreadId, Environment.CurrentManagedThreadId);
+        }
+
+        Disposed = true;
+        return true;
+    }
+
+    /// <summary>
+    /// Marks shutdown as complete (<see cref="PoolLifecycleState.Disposed"/>) and unblocks any concurrent shutdown waiters.
+    /// </summary>
+    private void CompleteShutdown()
+    {
+        Volatile.Write(ref _lifecycleState, (int)PoolLifecycleState.Disposed);
+        _shutdownSyncCompletedEvent.Set();
+        _shutdownCompletedTcs.TrySetResult();
+    }
+
+    /// <summary>
+    /// Atomically drains and synchronously retires all currently available objects in the pool.
+    /// Safe to invoke concurrently: each popped object is claimed atomically and retired exactly once.
+    /// </summary>
+    protected void DrainAvailableObjects()
+    {
+        while (AvailableObjects.TryPop(out var obj))
+        {
+            ReleaseAvailableSlot();
+            RetireObject(obj, ObjectRetirementReason.PoolShutdown);
+        }
+    }
+
+    /// <summary>
+    /// Atomically drains and asynchronously retires all currently available objects in the pool.
+    /// Safe to invoke concurrently: each popped object is claimed atomically and retired exactly once.
+    /// </summary>
+    protected async ValueTask DrainAvailableObjectsAsync()
+    {
+        while (AvailableObjects.TryPop(out var obj))
+        {
+            ReleaseAvailableSlot();
+            await RetireObjectAsync(obj, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Invoked once when shutdown begins (after transitioning to <see cref="PoolLifecycleState.Disposing"/>
+    /// and waking pending waiters, before draining available objects).
+    /// </summary>
+    protected virtual void OnBeginShutdown()
+    {
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart to <see cref="OnBeginShutdown"/>.
+    /// </summary>
+    protected virtual ValueTask OnBeginShutdownAsync()
+    {
+        OnBeginShutdown();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Invoked once after available objects have been drained and retired, immediately before
+    /// transitioning to <see cref="PoolLifecycleState.Disposed"/>.
+    /// </summary>
+    protected virtual void OnCompleteShutdown()
+    {
+    }
+
+    /// <summary>
+    /// Asynchronous counterpart to <see cref="OnCompleteShutdown"/>.
+    /// </summary>
+    protected virtual ValueTask OnCompleteShutdownAsync()
+    {
+        OnCompleteShutdown();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Asynchronously disposes the object pool and all currently available pooled objects.
+    /// <para>
+    /// <b>Outstanding lease semantics:</b> Objects that are actively leased when shutdown begins are
+    /// <b>not</b> disposed while in use. Instead, their leases remain valid for return and each
+    /// outstanding object is retired asynchronously (or synchronously if returned via <see cref="ReturnObject"/>
+    /// or <see cref="PoolModel{T}.Dispose"/>) when the lease is returned, without being reintroduced into the pool.
+    /// If a lease is abandoned without ever being disposed or returned, <see cref="PoolModel{T}"/>'s finalizer
+    /// acts as a safety net to retire the underlying resource upon garbage collection.
+    /// </para>
+    /// <para>
+    /// Concurrent calls to <see cref="Dispose()"/> and <see cref="DisposeAsync()"/> are idempotent:
+    /// only the first caller executes shutdown and retires available resources, while concurrent
+    /// <see cref="DisposeAsync()"/> callers asynchronously await shutdown completion.
+    /// </para>
     /// </summary>
     public virtual async ValueTask DisposeAsync()
     {
-        if (Disposed)
+        if (!TryBeginShutdown(isAsync: true))
+        {
+            await _shutdownCompletedTcs.Task.ConfigureAwait(false);
             return;
-
-        Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} active objects and {Available} available objects",
-            ActiveObjects.Count, AvailableObjects.Count);
-
-        // Dispose available objects
-        foreach (var obj in AvailableObjects)
-        {
-            await RetireObjectAsync(obj, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
         }
 
-        // Dispose active objects
-        foreach (var obj in _activeLeases.Values)
+        try
         {
-            await RetireObjectAsync(obj, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
+                ActiveLeaseCount, AvailableObjects.Count);
+
+            // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
+            _availabilityWaiters.Dispose();
+
+            await OnBeginShutdownAsync().ConfigureAwait(false);
+            await DrainAvailableObjectsAsync().ConfigureAwait(false);
+            await OnCompleteShutdownAsync().ConfigureAwait(false);
         }
-
-        AvailableObjects.Clear();
-        ActiveObjects.Clear();
-        _activeLeases.Clear();
-        Volatile.Write(ref _availableCount, 0);
-        Volatile.Write(ref _activeCount, 0);
-
-        _availabilityWaiters.Dispose();
-        Disposed = true;
-        GC.SuppressFinalize(this);
+        finally
+        {
+            CompleteShutdown();
+            GC.SuppressFinalize(this);
+        }
     }
 
     /// <summary>
-    /// Synchronously retires an object via the centralized retirement pipeline.
+    /// Synchronously retires an object via the centralized retirement pipeline and releases its reference ownership.
     /// </summary>
     internal virtual void RetireObject(T obj, ObjectRetirementReason reason)
     {
-        ObjectRetirement.Retire(obj, reason, logger: Logger);
+        try
+        {
+            ObjectRetirement.Retire(obj, reason, logger: Logger);
+        }
+        finally
+        {
+            ReleaseReferenceOwnership(obj);
+        }
     }
 
     /// <summary>
-    /// Asynchronously retires an object via the centralized retirement pipeline.
+    /// Asynchronously retires an object via the centralized retirement pipeline and releases its reference ownership.
     /// </summary>
-    internal virtual ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
+    internal virtual async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
     {
-        return ObjectRetirement.RetireAsync(
-            obj,
-            reason,
-            useAsyncDisposal: Configuration.UseAsyncDisposal,
-            logger: Logger);
+        try
+        {
+            await ObjectRetirement.RetireAsync(
+                obj,
+                reason,
+                useAsyncDisposal: Configuration.UseAsyncDisposal,
+                logger: Logger).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseReferenceOwnership(obj);
+        }
     }
 
     /// <summary>
@@ -814,7 +1102,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Dispose the pool and clean up resources
+    /// Synchronously disposes the object pool and all currently available pooled objects.
+    /// <para>
+    /// <b>Outstanding lease semantics:</b> Objects that are actively leased when shutdown begins are
+    /// <b>not</b> disposed while in use. Instead, their leases remain valid for return and each
+    /// outstanding object is retired when returned via <see cref="ReturnObject"/>,
+    /// <see cref="ReturnObjectAsync"/>, or <see cref="PoolModel{T}.Dispose"/>, without being reintroduced into the pool.
+    /// </para>
+    /// <para>
+    /// Concurrent calls to <see cref="Dispose()"/> and <see cref="DisposeAsync()"/> are idempotent:
+    /// only the first caller executes shutdown and retires available resources.
+    /// </para>
     /// </summary>
     public void Dispose()
     {
@@ -823,33 +1121,43 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Protected dispose method
+    /// Protected dispose method.
     /// </summary>
     protected virtual void Dispose(bool disposing)
     {
-        if (!Disposed && disposing)
+        if (!disposing)
         {
-            Logger?.LogInformation("Disposing ObjectPool with {Active} active objects and {Available} available objects",
-                ActiveObjects.Count, AvailableObjects.Count);
+            return;
+        }
 
-            foreach (var obj in AvailableObjects)
+        if (!TryBeginShutdown(isAsync: false))
+        {
+            // If another thread initiated synchronous shutdown, wait for it to finish
+            // (avoiding re-entrant self-deadlock and never blocking synchronously on an async DisposeAsync).
+            if (Volatile.Read(ref _shutdownInitiatedAsync) == 0 &&
+                Environment.CurrentManagedThreadId != Volatile.Read(ref _shutdownThreadId))
             {
-                RetireObject(obj, ObjectRetirementReason.PoolShutdown);
+                _shutdownSyncCompletedEvent.Wait();
             }
 
-            foreach (var obj in _activeLeases.Values)
-            {
-                RetireObject(obj, ObjectRetirementReason.PoolShutdown);
-            }
+            return;
+        }
 
-            AvailableObjects.Clear();
-            ActiveObjects.Clear();
-            _activeLeases.Clear();
-            Volatile.Write(ref _availableCount, 0);
-            Volatile.Write(ref _activeCount, 0);
+        try
+        {
+            Logger?.LogInformation("Disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
+                ActiveLeaseCount, AvailableObjects.Count);
 
+            // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
             _availabilityWaiters.Dispose();
-            Disposed = true;
+
+            OnBeginShutdown();
+            DrainAvailableObjects();
+            OnCompleteShutdown();
+        }
+        finally
+        {
+            CompleteShutdown();
         }
     }
 

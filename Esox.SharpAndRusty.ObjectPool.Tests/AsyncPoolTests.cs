@@ -146,7 +146,7 @@ public class AsyncPoolTests
     {
         // Arrange
         var pool = new ObjectPool<int>([1]);
-        var held = pool.GetObject().Unwrap();
+        using var held = pool.GetObject().Unwrap();
 
         var waitTask = pool.GetObjectAsync(TimeSpan.FromSeconds(10));
         await Task.Delay(20);

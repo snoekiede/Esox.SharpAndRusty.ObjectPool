@@ -46,6 +46,24 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     private LifecycleHookManager<T>? _lifecycleHookManager;
 
     /// <summary>
+    /// Cancelled immediately when shutdown begins to abort in-flight warm-up operations,
+    /// and disposed once no warm-up operation is referencing it.
+    /// </summary>
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private readonly object _warmupStateLock = new();
+    private int _warmupInFlight;
+    private bool _shutdownCtsDisposed;
+
+    /// <summary>
+    /// Coordinates in-flight background eviction checks with synchronous and asynchronous shutdown.
+    /// Never held while executing user callbacks or awaiting.
+    /// </summary>
+    private readonly object _evictionStateLock = new();
+    private int _evictionInFlight;
+    private ManualResetEventSlim? _evictionIdleEvent;
+    private TaskCompletionSource<bool>? _evictionIdleTcs;
+
+    /// <summary>
     /// The constructor for the queryable object pool
     /// </summary>
     /// <param name="initialObjects">the initial objects</param>
@@ -57,9 +75,15 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     }
 
     /// <summary>
-    /// The constructor for the dynamic object pool
+    /// The constructor for the dynamic object pool.
     /// </summary>
-    /// <param name="factory">creation function for new objects</param>
+    /// <remarks>
+    /// <b>Factory contract:</b> <paramref name="factory"/> must return a newly created, independently owned
+    /// reference instance on each invocation. Returning an instance already owned by the pool (whether
+    /// available, actively leased, validating, returning, or retiring) is rejected with
+    /// <see cref="PoolErrorKind.DuplicateResource"/> without disposing the existing owned instance.
+    /// </remarks>
+    /// <param name="factory">Creation function for new, independently owned objects.</param>
     public DynamicObjectPool(Func<T> factory) : base([])
     {
         this._factory = factory;
@@ -69,10 +93,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     }
 
     /// <summary>
-    /// The constructor for the dynamic object pool
+    /// The constructor for the dynamic object pool.
     /// </summary>
-    /// <param name="factory">creation function for new objects</param>
-    /// <param name="initialObjects">list of initial objects</param>
+    /// <remarks>
+    /// <b>Factory contract:</b> <paramref name="factory"/> must return a newly created, independently owned
+    /// reference instance on each invocation. Initial objects must also be distinct reference instances.
+    /// </remarks>
+    /// <param name="factory">Creation function for new, independently owned objects.</param>
+    /// <param name="initialObjects">List of distinct initial objects.</param>
     public DynamicObjectPool(Func<T> factory, List<T> initialObjects) : base(initialObjects)
     {
         this._factory = factory;
@@ -85,10 +113,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// Initializes a new instance of the <see cref="DynamicObjectPool{T}"/> class with a specified factory method,
     /// an initial collection of objects, optional pool configuration, and an optional logger.
     /// </summary>
-    /// <remarks>The <paramref name="factory"/> parameter is required and must not be null. The
-    /// <paramref name="initialObjects"/> list can be empty, but it must not be null. If <paramref
-    /// name="configuration"/> is provided, it will override the default pool behavior. The logger can be used to
-    /// monitor pool activity, such as object creation and disposal.</remarks>
+    /// <remarks>The <paramref name="factory"/> parameter is required and must not be null.
+    /// <b>Factory contract:</b> <paramref name="factory"/> must return a newly created, independently owned
+    /// reference instance on each invocation; returning an instance already owned by the pool is rejected with
+    /// <see cref="PoolErrorKind.DuplicateResource"/> without disposing the existing owned instance.
+    /// The <paramref name="initialObjects"/> list can be empty and must contain distinct reference instances.</remarks>
     /// <param name="factory">A function that creates new instances of the pooled object. This function is invoked when the pool needs to
     /// create additional objects.</param>
     /// <param name="initialObjects">A list of pre-created objects to populate the pool initially. These objects will be available for reuse
@@ -108,8 +137,12 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// Initializes a new instance of the <see cref="DynamicObjectPool{T}"/> class with the specified factory
     /// method, configuration, and optional logger.
     /// </summary>
-    /// <param name="factory">A function that creates new instances of the pooled object. This function is called when the pool needs to
-    /// allocate a new object.</param>
+    /// <remarks>
+    /// <b>Factory contract:</b> <paramref name="factory"/> must return a newly created, independently owned
+    /// reference instance on each invocation; returning an instance already owned by the pool is rejected with
+    /// <see cref="PoolErrorKind.DuplicateResource"/> without disposing the existing owned instance.
+    /// </remarks>
+    /// <param name="factory">A function that creates new, independently owned instances of the pooled object.</param>
     /// <param name="configuration">An optional <see cref="PoolConfiguration{T}"/> object that specifies the settings for the object pool, such as
     /// maximum size and eviction policies. If null, default settings are used.</param>
     /// <param name="logger">An optional <see cref="ILogger{TCategoryName}"/> instance used to log diagnostic information about the
@@ -188,40 +221,73 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         var shouldDispose = reason != ObjectRetirementReason.Eviction ||
                             (Configuration.EvictionConfiguration?.DisposeEvictedObjects ?? true);
 
-        ObjectRetirement.Retire(
-            obj,
-            reason,
-            shouldDispose: shouldDispose,
-            lifecycleHooks: _lifecycleHookManager,
-            evictionManager: _evictionManager,
-            logger: Logger);
+        try
+        {
+            ObjectRetirement.Retire(
+                obj,
+                reason,
+                shouldDispose: shouldDispose,
+                lifecycleHooks: _lifecycleHookManager,
+                evictionManager: _evictionManager,
+                logger: Logger);
+        }
+        finally
+        {
+            ReleaseReferenceOwnership(obj);
+        }
     }
 
-    internal override ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
+    internal override async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
     {
         var shouldDispose = reason != ObjectRetirementReason.Eviction ||
                             (Configuration.EvictionConfiguration?.DisposeEvictedObjects ?? true);
 
-        return ObjectRetirement.RetireAsync(
-            obj,
-            reason,
-            shouldDispose: shouldDispose,
-            useAsyncDisposal: Configuration.UseAsyncDisposal,
-            lifecycleHooks: _lifecycleHookManager,
-            evictionManager: _evictionManager,
-            logger: Logger);
+        try
+        {
+            await ObjectRetirement.RetireAsync(
+                obj,
+                reason,
+                shouldDispose: shouldDispose,
+                useAsyncDisposal: Configuration.UseAsyncDisposal,
+                lifecycleHooks: _lifecycleHookManager,
+                evictionManager: _evictionManager,
+                logger: Logger).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseReferenceOwnership(obj);
+        }
     }
 
     private void PerformEvictionCheck(object? state)
     {
-        if (_evictionManager == null || Disposed) return;
+        if (IsShuttingDownOrDisposed || _evictionManager is null)
+        {
+            return;
+        }
+
+        lock (_evictionStateLock)
+        {
+            if (IsShuttingDownOrDisposed || _evictionInFlight != 0)
+            {
+                return;
+            }
+
+            _evictionInFlight = 1;
+        }
 
         try
         {
-            var objectsToCheck = AvailableObjects.ToArray();
-            _evictionManager.RunEviction(objectsToCheck, obj =>
+            var evictionManager = _evictionManager;
+            if (evictionManager is null || IsShuttingDownOrDisposed)
             {
-                if (!TryClaimAvailableObject(obj))
+                return;
+            }
+
+            var objectsToCheck = AvailableObjects.ToArray();
+            evictionManager.RunEviction(objectsToCheck, obj =>
+            {
+                if (IsShuttingDownOrDisposed || !TryClaimAvailableObject(obj))
                 {
                     return false;
                 }
@@ -234,6 +300,20 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             Logger?.LogError(ex, "Error during eviction check");
+        }
+        finally
+        {
+            ManualResetEventSlim? idleEvent;
+            TaskCompletionSource<bool>? idleTcs;
+            lock (_evictionStateLock)
+            {
+                _evictionInFlight = 0;
+                idleEvent = _evictionIdleEvent;
+                idleTcs = _evictionIdleTcs;
+            }
+
+            idleEvent?.Set();
+            idleTcs?.TrySetResult(true);
         }
     }
 
@@ -261,6 +341,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 AvailableObjects.Push(tempStack.Pop());
             }
+
+            if (IsShuttingDownOrDisposed)
+            {
+                DrainAvailableObjects();
+            }
         }
 
         if (claimed)
@@ -277,7 +362,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// <returns>A Result wrapping the pooled object</returns>
     public override ExtendedResult<PoolModel<T>, Error> GetObject()
     {
-        if (Disposed)
+        if (IsShuttingDownOrDisposed)
         {
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
         }
@@ -312,6 +397,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
     private ExtendedResult<PoolModel<T>, Error> GetObjectInternal()
     {
+        if (IsShuttingDownOrDisposed)
+        {
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+        }
+
         if (!TryReserveActiveSlot())
         {
             return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached,
@@ -321,12 +411,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         var activeSlotCommitted = false;
         try
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
+
             T? result;
             bool found = false;
 
             while (this.AvailableObjects.TryPop(out result))
             {
                 ReleaseAvailableSlot();
+
+                if (IsShuttingDownOrDisposed)
+                {
+                    RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                    return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+                }
 
                 if (_evictionManager is not null && _evictionManager.ShouldEvict(result))
                 {
@@ -345,10 +446,29 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
                 _lifecycleHookManager?.ExecuteOnAcquire(result);
 
-                if (TryRegisterActiveLease(result, out var leaseId))
+                if (IsShuttingDownOrDisposed)
                 {
-                    activeSlotCommitted = true;
+                    RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                    return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
                 }
+
+                if (!TryRegisterActiveLease(result, out var leaseId))
+                {
+                    return PoolErrorExtensions.Create(
+                        PoolErrorKind.DuplicateResource,
+                        "Resource instance is already actively leased.");
+                }
+
+                if (IsShuttingDownOrDisposed)
+                {
+                    if (TryRemoveActiveLease(result, leaseId))
+                    {
+                        RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                    }
+                    return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+                }
+
+                activeSlotCommitted = true;
 
                 statistics.IncrementRetrieved();
                 var activeCount = ActiveLeaseCount;
@@ -358,6 +478,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 return new PoolModel<T>(result, this, leaseId);
             }
 
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
+
             if (this._factory is null)
             {
                 statistics.IncrementPoolEmpty();
@@ -365,22 +490,69 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 return PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.CannotCreateObject);
             }
 
-            T? newObject = this._factory.Invoke();
+            T newObject = this._factory.Invoke();
 
-            _lifecycleHookManager?.ExecuteOnCreate(newObject);
+            // Atomically claim pool-wide ownership of the factory-created instance.
+            // If it is already owned by the pool (available, active, validating, returning, retiring, or warming up),
+            // reject it immediately WITHOUT disposing it so the existing owner is unaffected.
+            if (!TryClaimReferenceOwnership(newObject))
+            {
+                Logger?.LogError("Factory returned a duplicate reference instance that is already owned by the pool.");
+                return PoolErrorExtensions.Create(
+                    PoolErrorKind.DuplicateResource,
+                    "Factory returned a duplicate reference instance that is already owned by the pool.");
+            }
 
-            // Track the new object for eviction
-            _evictionManager?.TrackObject(newObject);
-            _evictionManager?.RecordAccess(newObject);
+            // If shutdown began while the factory was executing, retire the newly owned resource
+            // exactly once and never lease it or add it to AvailableObjects.
+            if (IsShuttingDownOrDisposed)
+            {
+                RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
 
-            // Execute acquire hook
-            _lifecycleHookManager?.ExecuteOnAcquire(newObject);
+            try
+            {
+                _lifecycleHookManager?.ExecuteOnCreate(newObject);
+
+                // Track the new object for eviction
+                _evictionManager?.TrackObject(newObject);
+                _evictionManager?.RecordAccess(newObject);
+
+                // Execute acquire hook
+                _lifecycleHookManager?.ExecuteOnAcquire(newObject);
+            }
+            catch
+            {
+                RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
+                throw;
+            }
+
+            if (IsShuttingDownOrDisposed)
+            {
+                RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
 
             // Add directly to active objects without pushing to available first
-            if (TryRegisterActiveLease(newObject, out var newLeaseId))
+            if (!TryRegisterActiveLease(newObject, out var newLeaseId))
             {
-                activeSlotCommitted = true;
+                RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
+                return PoolErrorExtensions.Create(
+                    PoolErrorKind.DuplicateResource,
+                    "Resource instance is already actively leased.");
             }
+
+            if (IsShuttingDownOrDisposed)
+            {
+                if (TryRemoveActiveLease(newObject, newLeaseId))
+                {
+                    RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
+                }
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
+
+            activeSlotCommitted = true;
 
             statistics.IncrementRetrieved();
             var newActiveCount = ActiveLeaseCount;
@@ -415,14 +587,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// </summary>
     public override ExtendedResult<Unit, Error> ReturnObject(PoolModel<T> obj)
     {
-        if (Disposed)
-        {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
-        }
-
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
+
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
@@ -430,6 +602,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         ReleaseActiveSlot();
 
         _lifecycleHookManager?.ExecuteOnReturn(unwrapped);
+
+        // Outstanding lease returned during or after shutdown: retire it instead of reintroducing it to the pool.
+        if (IsShuttingDownOrDisposed)
+        {
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
 
         // Validate object if configured
         if (Configuration is { ValidateOnReturn: true, ValidationFunction: not null })
@@ -457,6 +639,15 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             }
         }
 
+        if (IsShuttingDownOrDisposed)
+        {
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
+
         // Atomically reserve an available slot to enforce MaxPoolSize
         if (!TryReserveAvailableSlot())
         {
@@ -473,17 +664,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        SignalOnReturn();
+        if (IsShuttingDownOrDisposed)
+        {
+            DrainAvailableObjects();
+        }
+        else
+        {
+            SignalOnReturn();
+        }
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
-        
-        return Unit.Value;
+            ActiveLeaseCount, AvailableObjects.Count);
 
+        return Unit.Value;
     }
 
     /// <summary>
@@ -491,14 +688,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// </summary>
     public override async ValueTask<ExtendedResult<Unit, Error>> ReturnObjectAsync(PoolModel<T> obj)
     {
-        if (Disposed)
-        {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
-        }
-
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||
             !TryRemoveActiveLease(unwrapped, leaseId))
         {
+            if (IsShuttingDownOrDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            }
+
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
             return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
         }
@@ -508,6 +705,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         if (_lifecycleHookManager is not null)
         {
             await _lifecycleHookManager.ExecuteOnReturnAsync(unwrapped).ConfigureAwait(false);
+        }
+
+        // Outstanding lease returned during or after shutdown: retire asynchronously instead of reintroducing it.
+        if (IsShuttingDownOrDisposed)
+        {
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
         }
 
         // Async validation takes precedence
@@ -561,6 +768,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             }
         }
 
+        // Re-check after async validation in case shutdown began while awaiting.
+        if (IsShuttingDownOrDisposed)
+        {
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            return Unit.Value;
+        }
+
         // Atomically reserve an available slot to enforce MaxPoolSize
         if (!TryReserveAvailableSlot())
         {
@@ -577,14 +794,21 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         _evictionManager?.RecordReturn(unwrapped);
 
         this.AvailableObjects.Push(unwrapped);
-        SignalOnReturn();
+        if (IsShuttingDownOrDisposed)
+        {
+            await DrainAvailableObjectsAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            SignalOnReturn();
+        }
 
         statistics.IncrementReturned();
         statistics.CurrentActiveObjects = ActiveLeaseCount;
         statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
 
         Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveObjects.Count, AvailableObjects.Count);
+            ActiveLeaseCount, AvailableObjects.Count);
 
         return Unit.Value;
     }
@@ -640,11 +864,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// <returns>An <see cref="ExtendedResult{Unit, Error}"/> indicating success or failure.</returns>
     public async Task<ExtendedResult<Unit,Error>> WarmUpAsync(int targetSize, CancellationToken cancellationToken = default)
     {
+        if (IsShuttingDownOrDisposed)
+        {
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
+        }
+
         if (_factory is null)
         {
             Logger?.LogWarning("Cannot warm up pool: no factory method provided");
             _warmupStatus.Errors.Add("No factory method available");
-            return Error.New("No factory method available");
+            return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, "No factory method available");
         }
 
         var stopwatch = Stopwatch.StartNew();
@@ -668,15 +897,32 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         Logger?.LogInformation("Starting pool warm-up: creating {Count} objects", objectsToCreate);
 
+        CancellationTokenSource linkedCts;
+        lock (_warmupStateLock)
+        {
+            if (IsShuttingDownOrDisposed || _shutdownCtsDisposed)
+            {
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
+            }
+
+            _warmupInFlight++;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
+        }
+
         var batchSize = Math.Min(Environment.ProcessorCount * 2, objectsToCreate);
         var tasks = new List<Task<T?>>();
 
         try
         {
-            for (int i = 0; i < objectsToCreate && !cancellationToken.IsCancellationRequested; i++)
+            for (int i = 0; i < objectsToCreate && !linkedCts.IsCancellationRequested && !IsShuttingDownOrDisposed; i++)
             {
                 tasks.Add(Task.Run(() =>
                 {
+                    if (IsShuttingDownOrDisposed || linkedCts.IsCancellationRequested)
+                    {
+                        return null;
+                    }
+
                     try
                     {
                         // Use circuit breaker protection during warm-up
@@ -686,21 +932,40 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                         }
                         return _factory.Invoke();
                     }
+                    catch (CircuitBreakerOpenException)
+                    {
+                        throw;
+                    }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
                         Logger?.LogError(ex, "Error creating object during warm-up");
                         _warmupStatus.Errors.Add($"Factory error: {ex.Message}");
                         return null;
                     }
-                }, cancellationToken));
+                }));
 
                 // Process in batches to avoid overwhelming the system
                 if (tasks.Count >= batchSize || i == objectsToCreate - 1)
                 {
                     var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+                    tasks.Clear();
 
                     foreach (var newObj in results.Where(o => o != null))
                     {
+                        // Atomically claim ownership; reject duplicates WITHOUT disposing the already-owned instance.
+                        if (!TryClaimReferenceOwnership(newObj!))
+                        {
+                            Logger?.LogError("Factory returned a duplicate reference instance during warm-up.");
+                            _warmupStatus.Errors.Add("Factory returned a duplicate reference instance already owned by the pool.");
+                            continue;
+                        }
+
+                        if (IsShuttingDownOrDisposed)
+                        {
+                            await RetireObjectAsync(newObj!, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                            continue;
+                        }
+
                         if (!TryReserveAvailableSlot())
                         {
                             await RetireObjectAsync(newObj!, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
@@ -708,25 +973,72 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                         }
 
                         AvailableObjects.Push(newObj!);
+                        if (IsShuttingDownOrDisposed)
+                        {
+                            await DrainAvailableObjectsAsync().ConfigureAwait(false);
+                            continue;
+                        }
+
                         SignalAvailability();
                         _evictionManager?.TrackObject(newObj!);
                         _warmupStatus.ObjectsCreated++;
                     }
+                }
+            }
 
-                    tasks.Clear();
+            // Drain any remaining scheduled tasks if the loop exited early due to cancellation/shutdown.
+            if (tasks.Count > 0)
+            {
+                var remaining = await Task.WhenAll(tasks).ConfigureAwait(false);
+                tasks.Clear();
+                foreach (var newObj in remaining.Where(o => o != null))
+                {
+                    if (TryClaimReferenceOwnership(newObj!))
+                    {
+                        await RetireObjectAsync(newObj!, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                    }
                 }
             }
         }
         catch (OperationCanceledException)
         {
             Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", _warmupStatus.ObjectsCreated);
-            return Error.New("Pool warm-up cancelled");
+            return IsShuttingDownOrDisposed
+                ? PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed")
+                : Error.New("Pool warm-up cancelled");
         }
         catch (CircuitBreakerOpenException ex)
         {
             Logger?.LogWarning("Pool warm-up interrupted by circuit breaker: {Message}", ex.Message);
             _warmupStatus.Errors.Add($"Circuit breaker open: {ex.Message}");
-            return Error.New($"Circuit breaker open: {ex.Message}");
+            return PoolErrorExtensions.Create(PoolErrorKind.CircuitBreakerOpen, $"Circuit breaker open: {ex.Message}");
+        }
+        finally
+        {
+            linkedCts.Dispose();
+            CancellationTokenSource? ctsToDispose = null;
+            lock (_warmupStateLock)
+            {
+                _warmupInFlight--;
+                if (_warmupInFlight == 0 && IsShuttingDownOrDisposed && !_shutdownCtsDisposed)
+                {
+                    _shutdownCtsDisposed = true;
+                    ctsToDispose = _shutdownCts;
+                }
+            }
+
+            ctsToDispose?.Dispose();
+        }
+
+        if (IsShuttingDownOrDisposed)
+        {
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", _warmupStatus.ObjectsCreated);
+            return Error.New("Pool warm-up cancelled");
         }
 
         stopwatch.Stop();
@@ -747,6 +1059,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     /// </summary>
     public async Task<ExtendedResult<Unit,Error>> WarmUpToPercentageAsync(double targetPercentage, CancellationToken cancellationToken = default)
     {
+        if (IsShuttingDownOrDisposed)
+        {
+            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
+        }
+
         if (targetPercentage < 0 || targetPercentage > 100)
         {
             return Error.New("Target percentage must be between 0 and 100");
@@ -769,34 +1086,76 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         return _warmupStatus;
     }
 
-    /// <summary>
-    /// Disposes the pool and releases resources
-    /// </summary>
-    protected override void Dispose(bool disposing)
+    private void CancelAndTryDisposeShutdownCts()
     {
-        if (disposing && !Disposed)
+        CancellationTokenSource? ctsToDispose = null;
+        lock (_warmupStateLock)
         {
-            _evictionCheckTimer?.Dispose();
-            _evictionManager?.Dispose();
-            _circuitBreaker?.Dispose();
+            if (!_shutdownCtsDisposed)
+            {
+                _shutdownCts.Cancel();
+                if (_warmupInFlight == 0)
+                {
+                    _shutdownCtsDisposed = true;
+                    ctsToDispose = _shutdownCts;
+                }
+            }
         }
 
-        base.Dispose(disposing);
+        ctsToDispose?.Dispose();
     }
 
-    /// <summary>
-    /// Asynchronously disposes the pool, including eviction timer and supporting services.
-    /// </summary>
-    public override async ValueTask DisposeAsync()
+    /// <inheritdoc />
+    protected override void OnBeginShutdown()
     {
-        if (!Disposed)
+        CancelAndTryDisposeShutdownCts();
+        _evictionCheckTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        _evictionCheckTimer?.Dispose();
+
+        ManualResetEventSlim? waitEvent = null;
+        lock (_evictionStateLock)
         {
-            _evictionCheckTimer?.Dispose();
-            _evictionManager?.Dispose();
-            _circuitBreaker?.Dispose();
+            if (_evictionInFlight != 0)
+            {
+                waitEvent = _evictionIdleEvent ??= new ManualResetEventSlim(false);
+            }
         }
 
-        await base.DisposeAsync().ConfigureAwait(false);
+        waitEvent?.Wait();
+        waitEvent?.Dispose();
+    }
+
+    /// <inheritdoc />
+    protected override async ValueTask OnBeginShutdownAsync()
+    {
+        CancelAndTryDisposeShutdownCts();
+        if (_evictionCheckTimer is not null)
+        {
+            _evictionCheckTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            await _evictionCheckTimer.DisposeAsync().ConfigureAwait(false);
+        }
+
+        Task? waitTask = null;
+        lock (_evictionStateLock)
+        {
+            if (_evictionInFlight != 0)
+            {
+                _evictionIdleTcs ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                waitTask = _evictionIdleTcs.Task;
+            }
+        }
+
+        if (waitTask is not null)
+        {
+            await waitTask.ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc />
+    protected override void OnCompleteShutdown()
+    {
+        _evictionManager?.Dispose();
+        _circuitBreaker?.Dispose();
     }
 }
 

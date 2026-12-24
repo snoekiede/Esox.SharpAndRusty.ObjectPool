@@ -101,22 +101,31 @@ public class AsyncDisposalTests
     }
 
     [Fact]
-    public async Task DisposeAsync_WithActiveObjects_ShouldDisposeAll()
+    public async Task DisposeAsync_WithActiveObjects_DefersActiveDisposalUntilLeaseReturned()
     {
         // Arrange
         var resource1 = new AsyncDisposableResource();
         var resource2 = new AsyncDisposableResource();
         var pool = new ObjectPool<AsyncDisposableResource>([resource1, resource2]);
 
-        // Get one object (make it active)
-        pool.GetObject();
+        // Get one object (make it active); the other remains available
+        var activeLease = pool.GetObject().Unwrap();
+        var activeResource = activeLease.Unwrap();
+        var availableResource = ReferenceEquals(activeResource, resource1) ? resource2 : resource1;
 
         // Act
         await pool.DisposeAsync();
 
-        // Assert - Both available and active objects should be disposed
-        Assert.True(resource1.IsDisposed);
-        Assert.True(resource2.IsDisposed);
+        // Assert - Available object is disposed immediately; active object is NOT disposed while leased
+        Assert.True(availableResource.IsDisposed);
+        Assert.False(activeResource.IsDisposed);
+
+        // Returning the outstanding lease retires it asynchronously without reintroducing it to the pool
+        var returnResult = await pool.ReturnObjectAsync(activeLease);
+        Assert.True(returnResult.IsSuccess);
+        Assert.True(activeResource.IsDisposed);
+        Assert.True(activeResource.WasDisposedAsync);
+        Assert.Equal(0, pool.AvailableObjectCount);
     }
 
     [Fact]

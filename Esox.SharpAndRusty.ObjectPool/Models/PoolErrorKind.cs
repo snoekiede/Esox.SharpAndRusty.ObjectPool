@@ -45,7 +45,12 @@ public enum PoolErrorKind
     /// <summary>
     /// The supplied lease is invalid, already returned, or belongs to a different pool.
     /// </summary>
-    InvalidLease
+    InvalidLease,
+
+    /// <summary>
+    /// A factory or acquisition attempted to introduce a reference instance that is already owned by the pool.
+    /// </summary>
+    DuplicateResource
 }
 
 /// <summary>
@@ -70,6 +75,7 @@ public static class PoolErrorExtensions
             PoolErrorKind.Disposed => ErrorKind.InvalidState,
             PoolErrorKind.Timeout => ErrorKind.Timeout,
             PoolErrorKind.InvalidLease => ErrorKind.InvalidInput,
+            PoolErrorKind.DuplicateResource => ErrorKind.InvalidOperation,
             _ => ErrorKind.Other
         };
 
