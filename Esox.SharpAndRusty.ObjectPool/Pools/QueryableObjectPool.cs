@@ -1,4 +1,5 @@
-﻿using System.Collections.Concurrent;
+﻿using System.Buffers;
+using System.Collections.Concurrent;
 using Esox.SharpAndRusty.ObjectPool.Constants;
 using Esox.SharpAndRusty.ObjectPool.Interfaces;
 using Esox.SharpAndRusty.ObjectPool.Lifecycle;
@@ -88,7 +89,10 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, $"ObjectDisposedException: {nameof(QueryableObjectPool<>)}");
         }
 
-        Logger?.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolUsingQueryAvailableCount, AvailableObjects.Count);
+        if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug(PoolConstants.Messages.AttemptingToGetObjectFromPoolUsingQueryAvailableCount, AvailableObjectCount);
+        }
 
         return AcquireMatchingInternal(query, incrementPoolEmptyOnMiss: true);
     }
@@ -280,14 +284,13 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     {
         if (IsShuttingDownOrDisposed)
         {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+            return PoolErrorExtensions.QueryablePoolDisposedError;
         }
 
         if (!TryReserveActiveSlot())
         {
             Logger?.LogWarning(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects);
-            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached,
-                string.Format(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects));
+            return MaxActiveReachedError;
         }
 
         var activeSlotCommitted = false;
@@ -295,17 +298,18 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
         {
             if (IsShuttingDownOrDisposed)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+                return PoolErrorExtensions.QueryablePoolDisposedError;
             }
 
             T? foundObject = default;
             var foundMatch = false;
-            var tempStack = new ConcurrentStack<T>();
+            T[]? poppedBuffer = null;
+            var poppedCount = 0;
 
             Interlocked.Increment(ref _activeTempPopScans);
             try
             {
-                while (!foundMatch && this.AvailableObjects.TryPop(out var item))
+                while (!foundMatch && TryPopAvailable(out var item))
                 {
                     bool isMatch;
                     try
@@ -314,7 +318,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                     }
                     catch
                     {
-                        tempStack.Push(item);
+                        AppendToRentedBuffer(ref poppedBuffer, ref poppedCount, item);
                         throw;
                     }
 
@@ -325,15 +329,25 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                         break;
                     }
 
-                    tempStack.Push(item);
+                    AppendToRentedBuffer(ref poppedBuffer, ref poppedCount, item);
                 }
             }
             finally
             {
-                var restoredAny = !tempStack.IsEmpty;
-                if (restoredAny)
+                var restoredAny = poppedCount > 0;
+                if (restoredAny && poppedBuffer is not null)
                 {
-                    this.AvailableObjects.PushRange([.. tempStack]);
+                    Array.Reverse(poppedBuffer, 0, poppedCount);
+                    PushAvailableRange(poppedBuffer, 0, poppedCount);
+                }
+
+                if (poppedBuffer is not null)
+                {
+                    if (System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                    {
+                        Array.Clear(poppedBuffer, 0, poppedCount);
+                    }
+                    ArrayPool<T>.Shared.Return(poppedBuffer);
                 }
 
                 Interlocked.Decrement(ref _activeTempPopScans);
@@ -353,7 +367,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             {
                 if (IsShuttingDownOrDisposed)
                 {
-                    return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+                    return PoolErrorExtensions.QueryablePoolDisposedError;
                 }
 
                 if (incrementPoolEmptyOnMiss)
@@ -362,8 +376,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 }
 
                 Logger?.LogWarning(PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
-                return ExtendedResult<PoolModel<T>, Error>.Err(
-                    PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.NoMatchingObjectsError);
             }
 
             ReleaseAvailableSlot();
@@ -371,14 +384,12 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             if (IsShuttingDownOrDisposed)
             {
                 RetireObject(foundObject!, ObjectRetirementReason.PoolShutdown);
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+                return PoolErrorExtensions.QueryablePoolDisposedError;
             }
 
             if (!TryRegisterActiveLease(foundObject!, out var leaseId))
             {
-                return PoolErrorExtensions.Create(
-                    PoolErrorKind.DuplicateResource,
-                    "Resource instance is already actively leased.");
+                return PoolErrorExtensions.DuplicateActiveLeaseError;
             }
 
             if (IsShuttingDownOrDisposed)
@@ -387,19 +398,23 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 {
                     RetireObject(foundObject!, ObjectRetirementReason.PoolShutdown);
                 }
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Pool has been disposed");
+                return PoolErrorExtensions.QueryablePoolDisposedError;
             }
 
             activeSlotCommitted = true;
 
             statistics.IncrementRetrieved();
             var activeCount = ActiveLeaseCount;
+            var availableCount = AvailableObjectCount;
             statistics.CurrentActiveObjects = activeCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = availableCount;
             statistics.UpdatePeakIfHigher(activeCount);
 
-            Logger?.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable,
-                activeCount, AvailableObjects.Count);
+            if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogDebug(PoolConstants.Messages.ObjectMatchingQueryRetrievedFromPoolActiveAvailable,
+                    activeCount, availableCount);
+            }
 
             return new PoolModel<T>(foundObject!, this, leaseId);
         }
@@ -414,5 +429,26 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 }
             }
         }
+    }
+
+    private static void AppendToRentedBuffer(ref T[]? buffer, ref int count, T item)
+    {
+        if (buffer is null)
+        {
+            buffer = ArrayPool<T>.Shared.Rent(16);
+        }
+        else if (count == buffer.Length)
+        {
+            var larger = ArrayPool<T>.Shared.Rent(buffer.Length * 2);
+            Array.Copy(buffer, larger, count);
+            if (System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+            {
+                Array.Clear(buffer, 0, count);
+            }
+            ArrayPool<T>.Shared.Return(buffer);
+            buffer = larger;
+        }
+
+        buffer[count++] = item;
     }
 }

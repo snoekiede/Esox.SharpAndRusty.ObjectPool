@@ -345,6 +345,7 @@ public class QueryableObjectPoolExtendedTests
     {
         // Arrange
         var loggerMock = new Mock<ILogger<QueryableObjectPool<Car>>>();
+        loggerMock.Setup(x => x.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         var initialObjects = Car.GetInitialCars();
 
         // Act

@@ -65,6 +65,19 @@ public static class PoolErrorExtensions
 {
     internal const string PoolErrorKindMetadataKey = "pool_error_kind";
 
+    internal static readonly Error PoolDisposedError = Create(PoolErrorKind.Disposed, "ObjectPool has been disposed.");
+    internal static readonly Error DynamicPoolDisposedError = Create(PoolErrorKind.Disposed, "Object has been disposed");
+    internal static readonly Error QueryablePoolDisposedError = Create(PoolErrorKind.Disposed, "Pool has been disposed");
+    internal static readonly Error NoObjectsAvailableError = Create(PoolErrorKind.Exhausted, Constants.PoolConstants.Messages.NoObjectsAvailable);
+    internal static readonly Error NoMatchingObjectsError = Create(PoolErrorKind.Exhausted, Constants.PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery);
+    internal static readonly Error CannotCreateObjectExhaustedError = Create(PoolErrorKind.Exhausted, Constants.PoolConstants.Messages.CannotCreateObject);
+    internal static readonly Error CircuitBreakerOpenError = Create(PoolErrorKind.CircuitBreakerOpen, "Circuit breaker is open");
+    internal static readonly Error InvalidLeaseError = Create(PoolErrorKind.InvalidLease, Constants.PoolConstants.Messages.ObjectNotInPool);
+    internal static readonly Error ValidationFailedError = Create(PoolErrorKind.ValidationFailed, Constants.PoolConstants.Messages.ValidationFailed);
+    internal static readonly Error PoolAtMaxSizeError = Create(PoolErrorKind.CapacityReached, Constants.PoolConstants.Messages.PoolAtMaxSize);
+    internal static readonly Error DuplicateActiveLeaseError = Create(PoolErrorKind.DuplicateResource, "Resource instance is already actively leased.");
+    internal static readonly Error DuplicateFactoryResourceError = Create(PoolErrorKind.DuplicateResource, "Factory returned a duplicate reference instance that is already owned by the pool.");
+
     /// <summary>
     /// Creates an <see cref="Error"/> tagged with the specified <see cref="PoolErrorKind"/> and matching <see cref="ErrorKind"/>.
     /// </summary>

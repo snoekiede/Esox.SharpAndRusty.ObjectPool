@@ -173,50 +173,58 @@ Job=Smoke  EnvironmentVariables=ESOX_BENCH_MODE=smoke  IterationCount=3  LaunchC
 
 ---
 
-## 5. Interpretation & Bottleneck Analysis
+## 5. Post-Optimization Results & Before/After Comparison
 
-Based on the measured data above, the most significant performance bottlenecks — ranked by impact — are:
+After profiling the initial smoke run, five targeted bookkeeping and hot-path optimizations were implemented (preserving all ownership, shutdown, and API guarantees without unsafe code or wrapper reuse):
 
-### 1. O(N) `ConcurrentStack<T>.Count` on Every Acquire and Return (Critical)
+1. **O(1) atomic counters (`_committedActiveLeaseCount`, `_publishedAvailableCount`):** Eliminated O(N) `ConcurrentStack<T>.Count` traversals and all-bucket-lock `ConcurrentDictionary.Count` calls on every acquire, return, and metrics poll.
+2. **Consolidated reference ownership & lease state machine (`_ownedReferences`):** Replaced `_activeLeases` (`ConcurrentDictionary<long, T>`) and hot-path `ActiveObjects` mutations with atomic `TryUpdate` state transitions (`0 = Available`, `1 = Active`, `2 = InFlight`) in `_ownedReferences` (and eliminated O(N) `_activeLeases.Values.Contains` snapshots for value types).
+3. **Zero-allocation `ArrayPool<T>.Shared` scan buffer in `QueryableObjectPool<T>`:** Replaced `new ConcurrentStack<T>()` + `[.. tempStack]` in `AcquireMatchingInternal`.
+4. **Non-throwing circuit breaker path & cached static `Error` instances:** Added `CircuitBreaker.TryExecuteInternal` (avoiding `CircuitBreakerOpenException` throw/catch on open circuits) and cached static `PoolErrorExtensions.*Error` instances + `MaxActiveReachedError`.
+5. **Two-phase single-pass O(N) background eviction & guarded `Logger.IsEnabled(LogLevel.Debug)`:** Replaced O(K * N) per-object stack re-scans in `PerformEvictionCheck` with a non-blocking candidate pass followed by a single O(N) `ArrayPool<T>.Shared` claim pass.
 
-- **Evidence:** `Esox_FixedObjectPool_Sync` nearly doubles from **512.16 ns** at `PoolSize = 16` to **943.61 ns** at `PoolSize = 256` (+431 ns, +84%) with identical `224 B` allocation, while `MicrosoftExtensions_DefaultObjectPool` remains constant (**12.05 ns** vs **12.17 ns**). `Queryable_NoPredicate_LifoPop` shows the exact same jump (**564.8 ns** -> **1,062.2 ns**).
-- **Root cause:** `ConcurrentStack<T>.Count` performs an O(N) traversal of its internal linked list. `ObjectPool<T>` and `DynamicObjectPool<T>` call `AvailableObjects.Count` on every `GetObject()` and `ReturnObject()` to update `statistics.CurrentAvailableObjects` and pass arguments to `Logger?.LogDebug(...)`, even though the pool already maintains an O(1) atomic `_availableCount` field. At `PoolSize = 4096`, this will scale into tens of microseconds per operation.
-- **Recommendation:** Replace `AvailableObjects.Count` on all hot paths with `Volatile.Read(ref _availableCount)` (O(1)), and guard `Logger?.LogDebug(...)` calls with `Logger?.IsEnabled(LogLevel.Debug)` or `[LoggerMessage]` source generators.
+### Before vs. After Summary (Same Machine, Release `--smoke`, `.NET 10.0.16`)
 
-### 2. Steady-State Per-Operation Allocation (`224 B/op`) & Finalizer Registration (High)
-
-- **Evidence:** Every Esox acquire+return allocates **224 B** (vs **0 B** for `Microsoft.Extensions.ObjectPool`), causing `0.0172` Gen0 collections per 1,000 ops. Under 8-thread contention, `Esox_FixedObjectPool_Concurrent` exhibits **0.3689 lock contentions/op** (vs **0.0298** for `Microsoft.Extensions.ObjectPool`).
-- **Root cause:**
-  1. `new PoolModel<T>(...)` allocates a class with a finalizer (`~PoolModel()`), which registers every single lease on the GC finalization queue on acquire and calls `GC.SuppressFinalize(this)` on return.
-  2. Each acquire+return performs 4 `ConcurrentDictionary` mutations across two separate dictionaries (`_activeLeases` and `ActiveObjects`), allocating dictionary nodes and taking bucket locks under contention.
-  3. `ConcurrentStack<T>.Push()` allocates a stack node on every return.
-- **Recommendation:**
-  1. Consolidate `_activeLeases` and `ActiveObjects` (or use a fixed-capacity slot array indexed by lease slot ID for pools with bounded `MaxActiveObjects`) to eliminate `ConcurrentDictionary` bucket locking and node allocations on the hot path.
-  2. Make finalizer-based abandoned-lease tracking opt-in (or separate from the hot-path lease wrapper) so normal `using` / `await using` leases avoid finalizer queue overhead.
-  3. Consider an array-backed lock-free ring/slot structure (similar to `DefaultObjectPool<T>`'s `_fastItem` + `T?[]`) for `AvailableObjects`.
-
-### 3. `QueryableObjectPool<T>` Predicate Scan Allocates O(K) Memory (High for Large Pools)
-
-- **Evidence:** At `PoolSize = 256`, `Queryable_Predicate_MatchMiddle` takes **4,995.7 ns / 9,552 B** and `Queryable_Predicate_MatchBottom` takes **8,028.3 ns / 18,768 B** (triggering Gen1 GCs), compared to **1,062.2 ns / 224 B** for LIFO pop.
-- **Root cause:** `AcquireMatchingInternal` allocates a `new List<T>()` and pops/re-pushes every non-matching element onto `ConcurrentStack<T>`, allocating a stack node per re-pushed element plus list resizing.
-- **Recommendation:** Rent the temporary buffer from `ArrayPool<T>.Shared` (instead of `new List<T>()`) and consider an array-backed or segmented storage strategy for `QueryableObjectPool<T>` so predicate scans inspect slots in place without popping and re-allocating stack nodes.
-
-### 4. Circuit Breaker Open Fast-Fail Throws Internally (Medium-High)
-
-- **Evidence:** `DynamicPool_CircuitBreakerOpen_GetObjectAsync` takes **1,751.12 ns / 1,008 B**, which is **20.5x slower** than `DynamicPool_MaxActiveReached_GetObject` (**85.40 ns / 336 B**).
-- **Root cause:** `DynamicObjectPool.GetObject()` delegates to `_circuitBreaker.Execute(...)`, which throws `CircuitBreakerOpenException` only for `GetObject()` to immediately catch it and convert it into `PoolErrorKind.CircuitBreakerOpen`.
-- **Recommendation:** Add a non-throwing `TryExecute` / `Result`-returning method on `CircuitBreaker` so open-circuit rejections bypass exception throwing/stack-trace capture entirely.
-
-### 5. Async Overhead, `await using`, and Failure-Path Allocations (Low-Medium)
-
-- **Positive finding:** `Async_GetImmediate_AndAwaitUsing` (**567.7 ns / 296 B**) adds only **+28.9 ns / +72 B** over `Sync_GetAndUsingDispose` (**538.8 ns / 224 B**) and is virtually identical to explicit `ReturnObjectAsync` (**553.5 ns / 296 B**), confirming that `PoolModel<T>.DisposeAsync()`'s synchronous fast path avoids extra state-machine allocations.
-- **Waiter contention (`Async_GetUnderGenuineContention_WaiterHandOff`):** **2,375.5 ns / 2,144 B** with `1.01` ThreadPool work items and `0.0001` lock contentions per handoff — `CancellationTokenSource.CreateLinkedTokenSource` and `TaskCompletionSource` allocation dominate the contended path. Pooling or avoiding linked `CancellationTokenSource` when `cancellationToken == default` would significantly cut contended async allocations.
-- **Error path allocations:** `FixedPool_Exhausted_GetObject` (**54.44 ns / 208 B**) and `FixedPool_MaxActiveReached_GetObject` (**78.74 ns / 336 B**) allocate a new `Error` + metadata dictionary + formatted string on every failure. Pre-allocating static `Error` instances for common exhaustion errors would eliminate failure-path allocations.
-- **Lifecycle hooks & telemetry:** `DynamicPool_SyncLifecycleHooks` adds **+218 ns / +240 B** per op due to hook-wrapper and `Stopwatch` overhead; `DynamicPool_TelemetryAndStatistics` (**2,720.8 ns / 2,032 B**) reflects per-op `ObjectPoolMeter` tag array allocations plus synchronous `MeterListener.RecordObservableInstruments()` polling (in production, observable gauges should only be scraped periodically by an OpenTelemetry exporter, not per operation).
+| Benchmark | Before Mean | After Mean | Speedup | Before Op/s | After Op/s | Before Alloc | After Alloc | Notes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `Esox_FixedObjectPool_Sync` (`PoolSize=16`) | 512.16 ns | **175.69 ns** | **2.91x** | 1.95M | **5.69M** | 224 B | **136 B** | -39% allocs |
+| `Esox_FixedObjectPool_Sync` (`PoolSize=256`) | 943.61 ns | **175.06 ns** | **5.39x** | 1.06M | **5.71M** | 224 B | **136 B** | Now O(1) flat across pool sizes |
+| `Esox_DynamicObjectPool_Sync` (`PoolSize=256`) | 971.26 ns | **177.95 ns** | **5.46x** | 1.03M | **5.62M** | 224 B | **136 B** | Now O(1) flat across pool sizes |
+| `Esox_FixedObjectPool_Concurrent` (`Concurrency=8`) | 8,830.02 ns | **5,131.34 ns** | **1.72x** | 113.3K | **194.9K** | 1,792 B | **1,088 B** | Lock contentions: **0.3689 → 0.0265** (-93%) |
+| `Esox_DynamicObjectPool_ColdCreate_AndRetire` | 596.30 ns | **202.07 ns** | **2.95x** | 1.68M | **4.95M** | 784 B | **512 B** | -35% allocs |
+| `Queryable_NoPredicate_LifoPop` (`PoolSize=256`) | 1,062.2 ns | **176.7 ns** | **6.01x** | 941K | **5.66M** | 224 B | **136 B** | -39% allocs |
+| `Queryable_Predicate_MatchMiddle` (`PoolSize=256`) | 4,995.7 ns | **2,675.0 ns** | **1.87x** | 200K | **374K** | 9,552 B | **4,288 B** | -55% allocs |
+| `Queryable_Predicate_MatchBottom` (`PoolSize=256`) | 8,028.3 ns | **5,440.6 ns** | **1.48x** | 125K | **184K** | 18,768 B | **8,384 B** | -55% allocs; Gen1 **0.0458 → 0.0076** |
+| `Async_GetImmediate_AndAwaitUsing` | 567.7 ns | **211.1 ns** | **2.69x** | 1.76M | **4.74M** | 296 B | **208 B** | -30% allocs |
+| `Async_GetUnderGenuineContention_WaiterHandOff` | 2,375.5 ns | **1,987.3 ns** | **1.20x** | 421K | **503K** | 2,144 B | **1,231 B** | -43% allocs |
+| `FixedPool_Exhausted_GetObject` | 54.44 ns | **23.18 ns** | **2.35x** | 18.4M | **43.1M** | 208 B | **24 B** | -88% allocs |
+| `FixedPool_MaxActiveReached_GetObject` | 78.74 ns | **17.21 ns** | **4.58x** | 12.7M | **58.1M** | 336 B | **24 B** | -93% allocs |
+| `DynamicPool_CircuitBreakerOpen_GetObjectAsync` | 1,751.12 ns | **98.57 ns** | **17.77x** | 571K | **10.1M** | 1,008 B | **168 B** | -83% allocs |
+| `DynamicPool_TelemetryAndStatistics` | 2,720.8 ns | **601.6 ns** | **4.52x** | 368K | **1.66M** | 2,032 B | **1,944 B** | O(1) gauge reads |
 
 ---
 
-## 6. Known Limitations
+## 6. Resource Tracking & Bookkeeping Invariants
+
+The remaining bookkeeping structures in `ObjectPool<T>` and derived pools maintain five explicitly separated states:
+
+| State | Tracking Mechanism | Invariants |
+|---|---|---|
+| **Reserved active capacity** | `int _activeCount` (`TryReserveActiveSlot` / `ReleaseActiveSlot`) | Atomic CAS enforces `0 <= _activeCount <= MaxActiveObjects`. Always rolled back in `finally` if acquisition does not commit a lease. Never reported as `Statistics.CurrentActiveObjects`. |
+| **Committed active leases** | `int _committedActiveLeaseCount` (`ActiveLeaseCount`) + `PoolModel<T>` (`_leaseId`, `_returnGuard`) | Incremented only when `TryRegisterActiveLease` succeeds; decremented only when `TryRemoveActiveLease` succeeds after `PoolModel<T>.TryClaimForReturn` wins its atomic CAS (`_returnGuard: 0 → 1`). Always `0 <= _committedActiveLeaseCount <= _activeCount`. |
+| **Reserved available capacity** | `int _availableCount` (`TryReserveAvailableSlot` / `ReleaseAvailableSlot`) | Atomic CAS enforces `0 <= _availableCount <= MaxPoolSize`. Decremented upon popping from `AvailableObjects` (acquisition, eviction, or shutdown drain). |
+| **Published available resources** | `ConcurrentStack<T> AvailableObjects` + `int _publishedAvailableCount` (`AvailableObjectCount`) | Incremented only via `PushAvailable` / `PushAvailableRange` and decremented only via `TryPopAvailable`. Provides O(1) availability reads without traversing `ConcurrentStack<T>`. |
+| **Reference ownership & in-flight states** | `ConcurrentDictionary<T, byte>? _ownedReferences` (`ReferenceEqualityComparer<T>`, `null` for value types) | Every pool-owned reference instance occupies exactly one state: `0` (`Available` in `AvailableObjects`), `1` (`Active` in one `PoolModel<T>`), or `2` (`InFlight`: factory init, warm-up, validation, return, or retirement). Entries are removed (`TryRemove`) only in `ReleaseReferenceOwnership` upon retirement, preventing memory leaks and ensuring duplicate references are rejected in all states. |
+
+### Remaining Bottlenecks & Conscious Trade-offs
+
+- **Remaining `136 B/op` on sync acquire/return:** Consists of `new PoolModel<T>` (including finalizer queue registration + `GC.SuppressFinalize`) and `ConcurrentStack<T>.Push()` node allocation. Keeping `PoolModel<T>` as a reference type with a finalizer safety net was intentionally retained over unsafe/pooled wrapper reuse to preserve public API compatibility and abandoned-lease leak protection.
+- **Remaining `ActiveObjects` field:** `protected ConcurrentDictionary<T, byte> ActiveObjects` is retained on `ObjectPool<T>` for binary/source compatibility with any external subclasses, but is no longer mutated on the hot path.
+- **`QueryableObjectPool<T>` predicate scans:** `ArrayPool<T>.Shared` eliminated temporary stack/array allocations (`-55%` bytes), leaving only `ConcurrentStack<T>.PushRange` node allocations (`O(K)`). Switching to an array-backed storage strategy would eliminate those remaining allocations at the cost of higher synchronization complexity.
+
+---
+
+## 7. Known Limitations
 
 - The results in Section 4 are from the **Smoke** configuration (`IterationCount = 3`, `WarmupCount = 2`, `LaunchCount = 1`). Because `N = 3`, BenchmarkDotNet's 99.9% confidence-interval `Error` margins are wide; use `--comprehensive` (`Job.Default`) before making final micro-optimization sign-offs.
 - `PoolSize = 1, 64, 4096` and `Concurrency = 4, 16, 32, 64` are implemented in the benchmark suite but were not executed in the smoke run.

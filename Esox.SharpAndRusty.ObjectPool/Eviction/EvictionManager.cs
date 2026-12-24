@@ -249,6 +249,70 @@ public class EvictionManager<T> : IDisposable where T : notnull
         return evictedCount;
     }
 
+    /// <summary>
+    /// Gets the maximum number of objects that may be evicted in a single eviction run.
+    /// </summary>
+    internal int MaxEvictionsPerRun => _configuration.MaxEvictionsPerRun;
+
+    /// <summary>
+    /// Returns <c>true</c> if eviction is enabled (<see cref="EvictionPolicy"/> is not <see cref="EvictionPolicy.None"/>).
+    /// </summary>
+    internal bool IsEnabled => _configuration.Policy != EvictionPolicy.None;
+
+    /// <summary>
+    /// Evaluates whether an already-popped object should be evicted, and if so updates per-reason
+    /// eviction counters and removes its tracking metadata.
+    /// </summary>
+    internal bool TryConsumeEviction(T obj)
+    {
+        if (_configuration.Policy == EvictionPolicy.None)
+        {
+            return false;
+        }
+
+        if (!_metadata.TryGetValue(obj, out var metadata))
+        {
+            return false;
+        }
+
+        bool ttlExpired = _configuration.Policy is EvictionPolicy.TimeToLive or EvictionPolicy.Combined
+                          && metadata.Age >= _configuration.TimeToLive;
+        bool idleExpired = _configuration.Policy is EvictionPolicy.IdleTimeout or EvictionPolicy.Combined
+                           && metadata.IdleTime >= _configuration.IdleTimeout;
+        bool customEviction = _configuration.CustomEvictionPredicate?.Invoke(obj, metadata) ?? false;
+
+        if (!ttlExpired && !idleExpired && !customEviction)
+        {
+            return false;
+        }
+
+        if (ttlExpired) _statistics.TtlEvictions++;
+        if (idleExpired) _statistics.IdleEvictions++;
+        if (customEviction) _statistics.CustomEvictions++;
+
+        _metadata.TryRemove(obj, out _);
+        _statistics.TotalEvictions++;
+        return true;
+    }
+
+    /// <summary>
+    /// Records summary statistics for a single-pass eviction run.
+    /// </summary>
+    internal void RecordEvictionRun(int evictedCount, TimeSpan elapsed)
+    {
+        _statistics.LastEvictionRun = DateTime.UtcNow;
+        _statistics.LastEvictionDuration = elapsed;
+        _statistics.EvictionRuns++;
+
+        if (evictedCount > 0 && _logger is not null && _logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Eviction run completed: {Count} objects evicted in {Duration}ms",
+                evictedCount,
+                elapsed.TotalMilliseconds);
+        }
+    }
+
     private void RunEviction(object? state)
     {
         // This is called by the timer for background eviction

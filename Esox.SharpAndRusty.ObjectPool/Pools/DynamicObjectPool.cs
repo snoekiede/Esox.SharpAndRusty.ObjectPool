@@ -1,4 +1,5 @@
-﻿using Esox.SharpAndRusty.ObjectPool.CircuitBreaker;
+﻿using System.Buffers;
+using Esox.SharpAndRusty.ObjectPool.CircuitBreaker;
 using Esox.SharpAndRusty.ObjectPool.Constants;
 using Esox.SharpAndRusty.ObjectPool.Eviction;
 using Esox.SharpAndRusty.ObjectPool.Lifecycle;
@@ -279,23 +280,97 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         try
         {
             var evictionManager = _evictionManager;
-            if (evictionManager is null || IsShuttingDownOrDisposed)
+            if (evictionManager is null || !evictionManager.IsEnabled || IsShuttingDownOrDisposed)
             {
                 return;
             }
 
-            var objectsToCheck = AvailableObjects.ToArray();
-            evictionManager.RunEviction(objectsToCheck, obj =>
+            var stopwatch = Stopwatch.StartNew();
+            var maxEvictions = evictionManager.MaxEvictionsPerRun;
+            var evictedCount = 0;
+
+            // Phase 1: Identify expired candidates without popping items from AvailableObjects so
+            // slow predicates or healthy checks never hide available objects from concurrent consumers.
+            HashSet<T>? expiredCandidates = null;
+            foreach (var candidate in AvailableObjects)
             {
-                if (IsShuttingDownOrDisposed || !TryClaimAvailableObject(obj))
+                if (IsShuttingDownOrDisposed)
                 {
-                    return false;
+                    break;
                 }
 
-                RetireObject(obj, ObjectRetirementReason.Eviction);
-                Logger?.LogDebug("Evicted object from pool");
-                return true;
-            }, disposeInManager: false);
+                if (evictionManager.ShouldEvict(candidate))
+                {
+                    expiredCandidates ??= !typeof(T).IsValueType
+                        ? new HashSet<T>(ReferenceEqualityComparer<T>.Instance)
+                        : new HashSet<T>();
+                    expiredCandidates.Add(candidate);
+                    if (expiredCandidates.Count >= maxEvictions)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            // Phase 2: If any candidates expired, claim them in a single O(N) pass using ArrayPool<T>
+            // (eliminating the previous O(K * N) per-object re-scan).
+            if (expiredCandidates is { Count: > 0 } && !IsShuttingDownOrDisposed)
+            {
+                var maxToScan = AvailableObjectCount;
+                T[]? retainedBuffer = null;
+                var retainedCount = 0;
+
+                try
+                {
+                    for (var scanned = 0; scanned < maxToScan && expiredCandidates.Count > 0; scanned++)
+                    {
+                        if (IsShuttingDownOrDisposed || !TryPopAvailable(out var item))
+                        {
+                            break;
+                        }
+
+                        if (expiredCandidates.Remove(item) && evictionManager.TryConsumeEviction(item))
+                        {
+                            ReleaseAvailableSlot();
+                            RetireObject(item, ObjectRetirementReason.Eviction);
+                            evictedCount++;
+                            if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+                            {
+                                Logger.LogDebug("Evicted object from pool");
+                            }
+                        }
+                        else
+                        {
+                            AppendToRetainedBuffer(ref retainedBuffer, ref retainedCount, item);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (retainedCount > 0 && retainedBuffer is not null)
+                    {
+                        Array.Reverse(retainedBuffer, 0, retainedCount);
+                        PushAvailableRange(retainedBuffer, 0, retainedCount);
+                    }
+
+                    if (retainedBuffer is not null)
+                    {
+                        if (System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                        {
+                            Array.Clear(retainedBuffer, 0, retainedCount);
+                        }
+                        ArrayPool<T>.Shared.Return(retainedBuffer);
+                    }
+
+                    if (IsShuttingDownOrDisposed)
+                    {
+                        DrainAvailableObjects();
+                    }
+                }
+            }
+
+            stopwatch.Stop();
+            evictionManager.RecordEvictionRun(evictedCount, stopwatch.Elapsed);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -317,43 +392,25 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
     }
 
-    private bool TryClaimAvailableObject(T target)
+    private static void AppendToRetainedBuffer(ref T[]? buffer, ref int count, T item)
     {
-        var tempStack = new Stack<T>();
-        var claimed = false;
-
-        try
+        if (buffer is null)
         {
-            while (AvailableObjects.TryPop(out var item))
-            {
-                if (ReferenceEquals(item, target))
-                {
-                    claimed = true;
-                    break;
-                }
-
-                tempStack.Push(item);
-            }
+            buffer = ArrayPool<T>.Shared.Rent(16);
         }
-        finally
+        else if (count == buffer.Length)
         {
-            while (tempStack.Count > 0)
+            var larger = ArrayPool<T>.Shared.Rent(buffer.Length * 2);
+            Array.Copy(buffer, larger, count);
+            if (System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences<T>())
             {
-                AvailableObjects.Push(tempStack.Pop());
+                Array.Clear(buffer, 0, count);
             }
-
-            if (IsShuttingDownOrDisposed)
-            {
-                DrainAvailableObjects();
-            }
+            ArrayPool<T>.Shared.Return(buffer);
+            buffer = larger;
         }
 
-        if (claimed)
-        {
-            ReleaseAvailableSlot();
-        }
-
-        return claimed;
+        buffer[count++] = item;
     }
 
     /// <summary>
@@ -366,24 +423,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (IsShuttingDownOrDisposed)
         {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            return PoolErrorExtensions.DynamicPoolDisposedError;
         }
 
         if (_circuitBreaker is not null)
         {
-            try
+            if (_circuitBreaker.TryExecuteInternal(GetObjectInternal, out var cbResult, out var cbEx))
             {
-                return _circuitBreaker.Execute(GetObjectInternal);
+                return cbResult;
             }
-            catch (CircuitBreakerOpenException)
+
+            if (cbEx is null)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.CircuitBreakerOpen, "Circuit breaker is open");
+                return PoolErrorExtensions.CircuitBreakerOpenError;
             }
-            catch (Exception ex)
-            {
-                Logger?.LogError(ex, "Error creating new object");
-                return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, PoolConstants.Messages.CannotCreateObject);
-            }
+
+            Logger?.LogError(cbEx, "Error creating new object");
+            return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, PoolConstants.Messages.CannotCreateObject);
         }
 
         try
@@ -401,13 +457,12 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     {
         if (IsShuttingDownOrDisposed)
         {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+            return PoolErrorExtensions.DynamicPoolDisposedError;
         }
 
         if (!TryReserveActiveSlot())
         {
-            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached,
-                string.Format(PoolConstants.Messages.MaxActiveLimitFormat, Configuration.MaxActiveObjects));
+            return MaxActiveReachedError;
         }
 
         var activeSlotCommitted = false;
@@ -415,13 +470,13 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             if (IsShuttingDownOrDisposed)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+                return PoolErrorExtensions.DynamicPoolDisposedError;
             }
 
             T? result;
             bool found = false;
 
-            while (this.AvailableObjects.TryPop(out result))
+            while (TryPopAvailable(out result))
             {
                 ReleaseAvailableSlot();
 
@@ -475,7 +530,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 statistics.IncrementRetrieved();
                 var activeCount = ActiveLeaseCount;
                 statistics.CurrentActiveObjects = activeCount;
-                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
                 statistics.UpdatePeakIfHigher(activeCount);
                 return new PoolModel<T>(result, this, leaseId);
             }
@@ -558,12 +613,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
             statistics.IncrementRetrieved();
             var newActiveCount = ActiveLeaseCount;
+            var newAvailableCount = AvailableObjectCount;
             statistics.CurrentActiveObjects = newActiveCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = newAvailableCount;
             statistics.UpdatePeakIfHigher(newActiveCount);
 
-            Logger?.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}",
-                newActiveCount, AvailableObjects.Count);
+            if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+            {
+                Logger.LogDebug("Created new object dynamically. Active: {Active}, Available: {Available}",
+                    newActiveCount, newAvailableCount);
+            }
 
             return new PoolModel<T>(newObject, this, newLeaseId);
         }
@@ -615,7 +674,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
             return Unit.Value;
         }
 
@@ -630,7 +689,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed));
+                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.ValidationFailedError);
             }
 
             if (valid.IsFailure)
@@ -640,8 +699,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
-                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
+                return PoolErrorExtensions.ValidationFailedError;
             }
         }
 
@@ -650,7 +709,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
             return Unit.Value;
         }
 
@@ -662,14 +721,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return PoolErrorExtensions.PoolAtMaxSizeError;
         }
 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
-        this.AvailableObjects.Push(unwrapped);
+        PushAvailable(unwrapped);
         if (IsShuttingDownOrDisposed)
         {
             DrainAvailableObjects();
@@ -680,11 +739,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = ActiveLeaseCount;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+        var activeAfterReturn = ActiveLeaseCount;
+        var availableAfterReturn = AvailableObjectCount;
+        statistics.CurrentActiveObjects = activeAfterReturn;
+        statistics.CurrentAvailableObjects = availableAfterReturn;
 
-        Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveLeaseCount, AvailableObjects.Count);
+        if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
+                activeAfterReturn, availableAfterReturn);
+        }
 
         return Unit.Value;
     }
@@ -699,11 +763,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             if (IsShuttingDownOrDisposed)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
+                return PoolErrorExtensions.DynamicPoolDisposedError;
             }
 
             Logger?.LogWarning(PoolConstants.Messages.ObjectNotInActiveList);
-            return PoolErrorExtensions.Create(PoolErrorKind.InvalidLease, PoolConstants.Messages.ObjectNotInPool);
+            return PoolErrorExtensions.InvalidLeaseError;
         }
 
         ReleaseActiveSlot();
@@ -719,7 +783,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
             return Unit.Value;
         }
 
@@ -734,7 +798,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Async validation function threw; discarding object");
-                isValid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Async validation function threw; discarding object"));
+                isValid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.ValidationFailedError);
             }
 
             if (isValid.IsFailure)
@@ -744,8 +808,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
-                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
+                return PoolErrorExtensions.ValidationFailedError;
             }
         }
         // Fall back to sync validation if no async validation
@@ -759,7 +823,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Logger?.LogError(ex, "Validation function threw; discarding object");
-                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, "Validation function threw; discarding object"));
+                valid = ExtendedResult<Unit, Error>.Err(PoolErrorExtensions.ValidationFailedError);
             }
 
             if (valid.IsFailure)
@@ -769,8 +833,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
-                statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-                return PoolErrorExtensions.Create(PoolErrorKind.ValidationFailed, PoolConstants.Messages.ValidationFailed);
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
+                return PoolErrorExtensions.ValidationFailedError;
             }
         }
 
@@ -780,7 +844,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
             return Unit.Value;
         }
 
@@ -792,14 +856,14 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
-            statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
-            return PoolErrorExtensions.Create(PoolErrorKind.CapacityReached, PoolConstants.Messages.PoolAtMaxSize);
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return PoolErrorExtensions.PoolAtMaxSizeError;
         }
 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
-        this.AvailableObjects.Push(unwrapped);
+        PushAvailable(unwrapped);
         if (IsShuttingDownOrDisposed)
         {
             await DrainAvailableObjectsAsync().ConfigureAwait(false);
@@ -810,11 +874,16 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
 
         statistics.IncrementReturned();
-        statistics.CurrentActiveObjects = ActiveLeaseCount;
-        statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
+        var activeAfterAsyncReturn = ActiveLeaseCount;
+        var availableAfterAsyncReturn = AvailableObjectCount;
+        statistics.CurrentActiveObjects = activeAfterAsyncReturn;
+        statistics.CurrentAvailableObjects = availableAfterAsyncReturn;
 
-        Logger?.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
-            ActiveLeaseCount, AvailableObjects.Count);
+        if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug(PoolConstants.Messages.ObjectReturnedToPoolActiveAvailable,
+                activeAfterAsyncReturn, availableAfterAsyncReturn);
+        }
 
         return Unit.Value;
     }
@@ -941,7 +1010,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         var stopwatch = Stopwatch.StartNew();
         var effectiveTarget = Math.Min(targetSize, Configuration.MaxPoolSize);
-        var currentSize = AvailableObjects.Count;
+        var currentSize = AvailableObjectCount;
         var objectsToCreate = effectiveTarget - currentSize;
 
         var createdCount = 0;
@@ -994,7 +1063,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                    !circuitBreakerOpened)
             {
                 // Avoid creating unnecessary tasks if concurrent returns already satisfied the target.
-                var availableNow = AvailableObjects.Count;
+                var availableNow = AvailableObjectCount;
                 var stillNeeded = Math.Min(remainingToAttempt, Math.Max(0, effectiveTarget - availableNow));
                 if (stillNeeded <= 0)
                 {
@@ -1075,7 +1144,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                     }
 
                     // 5. Publish to AvailableObjects and guard against concurrent shutdown.
-                    AvailableObjects.Push(instance);
+                    PushAvailable(instance);
                     if (IsShuttingDownOrDisposed)
                     {
                         await DrainAvailableObjectsAsync().ConfigureAwait(false);
@@ -1124,7 +1193,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, "Pool warm-up failed: all factory invocations failed.");
             }
 
-            var targetAchieved = createdCount >= objectsToCreate || AvailableObjects.Count >= effectiveTarget;
+            var targetAchieved = createdCount >= objectsToCreate || AvailableObjectCount >= effectiveTarget;
             if (!targetAchieved || errorCount > 0)
             {
                 Logger?.LogWarning(

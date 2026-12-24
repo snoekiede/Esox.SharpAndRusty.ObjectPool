@@ -134,6 +134,40 @@ public class CircuitBreaker : IDisposable
     }
 
     /// <summary>
+    /// Internal non-throwing execution path used by <see cref="Pools.DynamicObjectPool{T}"/>
+    /// to avoid exception allocation when the circuit breaker is open.
+    /// </summary>
+    internal bool TryExecuteInternal<T>(Func<T> operation, out T result, out Exception? exception)
+    {
+        if (!TryAcquirePermission())
+        {
+            lock (_stateLock)
+            {
+                _statistics.RejectedOperations++;
+            }
+
+            result = default!;
+            exception = null;
+            return false;
+        }
+
+        try
+        {
+            result = operation();
+            RecordSuccess();
+            exception = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecordFailure(ex);
+            result = default!;
+            exception = ex;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Checks if the circuit allows operations
     /// </summary>
     private bool TryAcquirePermission()
