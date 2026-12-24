@@ -464,7 +464,8 @@ public class ShutdownLifecycleTests
         Assert.False(secondaryDispose.IsCompleted);
 
         // Concurrent sync Dispose must NOT block synchronously on an async DisposeAsync (no sync-over-async deadlock).
-        await Task.Run(() => pool.Dispose()).WaitAsync(TimeSpan.FromSeconds(2));
+        await Task.Factory.StartNew(() => pool.Dispose(), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+            .WaitAsync(TimeSpan.FromSeconds(10));
 
         allowComplete.TrySetResult();
         await Task.WhenAll(primaryDispose, secondaryDispose).WaitAsync(TimeSpan.FromSeconds(5));

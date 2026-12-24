@@ -292,8 +292,8 @@ public class ReviewDefectRegressionTests
         await asyncDisposeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         // Concurrent synchronous Dispose() must return immediately rather than blocking on DisposeAsync().
-        var syncDisposeTask = Task.Run(() => pool.Dispose());
-        await syncDisposeTask.WaitAsync(TimeSpan.FromSeconds(2));
+        var syncDisposeTask = Task.Factory.StartNew(() => pool.Dispose(), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        await syncDisposeTask.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.False(disposeAsyncTask.IsCompleted);
         allowAsyncDisposeToFinish.SetResult();

@@ -280,7 +280,7 @@ public class QueryableObjectPoolExtendedTests
     }
 
     [Fact]
-    public void TestMassiveParallelAccess()
+    public async Task TestMassiveParallelAccess()
     {
         // Arrange - Create a large pool
         var initialObjects = new List<Car>();
@@ -299,7 +299,7 @@ public class QueryableObjectPoolExtendedTests
         for (int i = 0; i < 500; i++)
         {
             int makeIndex = i % 10;
-            tasks.Add(Task.Run(() =>
+            tasks.Add(Task.Run(async () =>
             {
                 try
                 {
@@ -307,8 +307,8 @@ public class QueryableObjectPoolExtendedTests
                     if (pool.TryGetObject(c => c.Make == $"Make{makeIndex}", out var model).IsSuccess)
                     {
                         Interlocked.Increment(ref successCount);
-                        // Simulate work
-                        Thread.Sleep(5);
+                        // Yield asynchronously instead of blocking a ThreadPool worker with Thread.Sleep
+                        await Task.Yield();
                         model?.Dispose();
                     }
                     else
@@ -324,7 +324,7 @@ public class QueryableObjectPoolExtendedTests
         }
 
         // Wait for all tasks to complete
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
 
         // Assert
         Assert.Empty(exceptions); // No exceptions should be thrown
@@ -441,7 +441,7 @@ public class QueryableObjectPoolExtendedTests
     }
 
     [Fact]
-    public void TestRaceConditionInQueryOperation()
+    public async Task TestRaceConditionInQueryOperation()
     {
         // Arrange
         var initialObjects = new List<Car>();
@@ -470,10 +470,10 @@ public class QueryableObjectPoolExtendedTests
         }
 
         // Wait for all tasks to complete
-        Task.WaitAll([.. tasks.Select(t => t as Task)]);
+        var allResults = await Task.WhenAll(tasks);
 
         // Get results
-        var results = tasks.Select(t => t.Result).Where(r => r != null).ToList();
+        var results = allResults.Where(r => r != null).ToList();
 
         // Assert
         Assert.Equal(5, results.Count); // Only 5 Ford cars should be retrieved

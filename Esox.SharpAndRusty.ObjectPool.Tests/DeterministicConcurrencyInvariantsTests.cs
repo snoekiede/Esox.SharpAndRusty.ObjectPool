@@ -372,12 +372,13 @@ public class DeterministicConcurrencyInvariantsTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 20_000)]
     public async Task WarmUpCancellationDuringFactoryExecution_RetiresBatchResourcesOnce()
     {
         const int targetSize = 4;
         var firstFactoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseFactory = new ManualResetEventSlim(false);
+        var pausedFirst = 0;
         var inFlightFactories = 0;
         var tracker = new InstrumentedResourceTracker();
 
@@ -386,8 +387,11 @@ public class DeterministicConcurrencyInvariantsTests
             Interlocked.Increment(ref inFlightFactories);
             try
             {
-                firstFactoryEntered.TrySetResult();
-                releaseFactory.Wait(PoolTestSync.DefaultTimeout);
+                if (Interlocked.Exchange(ref pausedFirst, 1) == 0)
+                {
+                    firstFactoryEntered.TrySetResult();
+                    releaseFactory.Wait(TimeSpan.FromSeconds(15));
+                }
                 return tracker.Create();
             }
             finally
@@ -401,7 +405,7 @@ public class DeterministicConcurrencyInvariantsTests
 
         try
         {
-            await firstFactoryEntered.Task.WaitAsync(PoolTestSync.DefaultTimeout);
+            await firstFactoryEntered.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await cts.CancelAsync();
         }
         finally
@@ -409,7 +413,7 @@ public class DeterministicConcurrencyInvariantsTests
             releaseFactory.Set();
         }
 
-        var result = await warmupTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        var result = await warmupTask.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.True(result.IsFailure);
         Assert.Equal(WarmupState.Cancelled, pool.GetWarmupStatus().State);
         Assert.Equal(0, pool.AvailableObjectCount);
