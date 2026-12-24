@@ -50,7 +50,12 @@ public enum PoolErrorKind
     /// <summary>
     /// A factory or acquisition attempted to introduce a reference instance that is already owned by the pool.
     /// </summary>
-    DuplicateResource
+    DuplicateResource,
+
+    /// <summary>
+    /// A warm-up operation is already in progress on the pool.
+    /// </summary>
+    WarmupInProgress
 }
 
 /// <summary>
@@ -76,6 +81,7 @@ public static class PoolErrorExtensions
             PoolErrorKind.Timeout => ErrorKind.Timeout,
             PoolErrorKind.InvalidLease => ErrorKind.InvalidInput,
             PoolErrorKind.DuplicateResource => ErrorKind.InvalidOperation,
+            PoolErrorKind.WarmupInProgress => ErrorKind.InvalidOperation,
             _ => ErrorKind.Other
         };
 

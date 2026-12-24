@@ -306,23 +306,40 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Signals one waiting asynchronous caller that an object or active slot has become available.
+    /// Signals one waiting asynchronous caller that a pooled resource has become available.
     /// </summary>
     protected void SignalAvailability()
     {
-        _availabilityWaiters.SignalOne();
+        _availabilityWaiters.SignalOne(WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable);
     }
 
     /// <summary>
-    /// Signals all waiting asynchronous callers that objects have become available.
+    /// Signals all waiting asynchronous callers that pooled resources have become available.
     /// </summary>
     protected void SignalAllAvailability()
     {
-        _availabilityWaiters.SignalAll();
+        _availabilityWaiters.SignalAll(WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable);
     }
 
     /// <summary>
-    /// Signals waiting callers when an object or active slot is returned.
+    /// Signals one waiter blocked on <see cref="PoolErrorKind.CapacityReached"/> that an active slot
+    /// has been released (without waking waiters blocked solely on an empty pool).
+    /// </summary>
+    protected void SignalCapacityAvailable()
+    {
+        _availabilityWaiters.SignalOne(WaiterInterest.CapacityAvailable);
+    }
+
+    /// <summary>
+    /// Signals waiters that raced with a concurrent query scan that temporarily removed items have been restored.
+    /// </summary>
+    protected void SignalScanRestored()
+    {
+        _availabilityWaiters.SignalAll(WaiterInterest.ScanRestored);
+    }
+
+    /// <summary>
+    /// Signals waiting callers when an object is returned to <see cref="AvailableObjects"/>.
     /// Derived pools (such as <see cref="QueryableObjectPool{T}"/>) can override to wake all waiters.
     /// </summary>
     protected virtual void SignalOnReturn()
@@ -331,11 +348,33 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Enqueues a waiter on the shared availability waiter queue.
+    /// Returns <c>true</c> if a concurrent predicate scan currently holds temporarily popped objects.
     /// </summary>
-    internal AsyncWaiterQueue.WaiterRegistration EnqueueAvailabilityWaiter()
+    protected virtual bool HasActiveScanContention() => false;
+
+    /// <summary>
+    /// Enqueues a waiter on the shared availability waiter queue with the specified interest mask.
+    /// </summary>
+    internal AsyncWaiterQueue.WaiterRegistration EnqueueAvailabilityWaiter(WaiterInterest interest)
     {
-        return _availabilityWaiters.Enqueue();
+        return _availabilityWaiters.Enqueue(interest);
+    }
+
+    /// <summary>
+    /// Computes the <see cref="WaiterInterest"/> mask corresponding to a retryable acquisition failure.
+    /// </summary>
+    internal static WaiterInterest GetWaiterInterest(Error error, bool sawScanContention = false)
+    {
+        var interest = error.TryGetPoolErrorKind(out var kind) && kind == PoolErrorKind.CapacityReached
+            ? WaiterInterest.CapacityAvailable | WaiterInterest.ResourceAvailable
+            : WaiterInterest.ResourceAvailable;
+
+        if (sawScanContention)
+        {
+            interest |= WaiterInterest.ScanRestored;
+        }
+
+        return interest;
     }
 
     /// <summary>
@@ -416,6 +455,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             if (!activeSlotCommitted)
             {
                 ReleaseActiveSlot();
+                if (!IsShuttingDownOrDisposed)
+                {
+                    SignalCapacityAvailable();
+                }
             }
         }
     }
@@ -467,7 +510,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 RetireObject(unwrapped, ObjectRetirementReason.ValidationFailed);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -490,7 +533,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             RetireObject(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded);
-            SignalOnReturn();
+            SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -564,7 +607,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -586,7 +629,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -609,7 +652,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
-            SignalOnReturn();
+            SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -748,7 +791,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         var effectiveTimeout = timeout == TimeSpan.Zero ? Configuration.DefaultTimeout : timeout;
 
         Logger?.LogDebug("Starting async object retrieval with timeout: {Timeout}", effectiveTimeout);
+
+        var contendedBefore = HasActiveScanContention();
         var poolModel = GetObject();
+        var sawScanContention = contendedBefore || HasActiveScanContention();
+
         // Try once without waiting before entering the waiter loop.
         if (poolModel.IsSuccess)
         {
@@ -757,8 +804,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
 
         // Only wait for transient availability failures (Exhausted, CapacityReached);
-        // return terminal/non-retryable errors (e.g. CircuitBreakerOpen, FactoryFailure, Disposed) immediately.
-        if (poolModel.TryGetError(out var initialError) && !initialError.IsRetryableInAsyncWait())
+        // return terminal/non-retryable errors (e.g. CircuitBreakerOpen, FactoryFailure, DuplicateResource, Disposed) immediately.
+        if (!poolModel.TryGetError(out var lastError) || !lastError.IsRetryableInAsyncWait())
         {
             return poolModel;
         }
@@ -774,9 +821,13 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
-            var waiter = _availabilityWaiters.Enqueue();
+            var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
+            var waiter = _availabilityWaiters.Enqueue(registeredInterest);
 
+            contendedBefore = HasActiveScanContention();
             poolModel = GetObject();
+            sawScanContention = contendedBefore || HasActiveScanContention();
+
             if (poolModel.IsSuccess)
             {
                 waiter.Cancel(forwardSignalIfAlreadyWoken: true);
@@ -784,10 +835,18 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 return poolModel;
             }
 
-            if (poolModel.TryGetError(out var retryError) && !retryError.IsRetryableInAsyncWait())
+            if (!poolModel.TryGetError(out lastError) || !lastError.IsRetryableInAsyncWait())
             {
                 waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 return poolModel;
+            }
+
+            // If the failure reason changed (e.g. Exhausted <-> CapacityReached or scan contention appeared),
+            // re-register with the updated interest mask before awaiting.
+            if (GetWaiterInterest(lastError, sawScanContention) != registeredInterest)
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                continue;
             }
 
             bool signalled;
@@ -810,6 +869,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
                 return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
             }
+            catch
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                throw;
+            }
 
             if (!signalled)
             {
@@ -817,18 +881,21 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            contendedBefore = HasActiveScanContention();
             poolModel = GetObject();
+            sawScanContention = contendedBefore || HasActiveScanContention();
+
             if (poolModel.IsSuccess)
             {
                 Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalSuccess);
                 return poolModel;
             }
 
-            if (poolModel.TryGetError(out var postWaitError) && !postWaitError.IsRetryableInAsyncWait())
+            if (!poolModel.TryGetError(out lastError) || !lastError.IsRetryableInAsyncWait())
             {
                 return poolModel;
             }
-            // Another thread consumed the object; loop and re-enqueue.
+            // Another thread consumed the object/slot; loop and re-enqueue under the same overall timeout.
         }
     }
 

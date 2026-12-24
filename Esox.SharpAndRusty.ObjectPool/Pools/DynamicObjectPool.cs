@@ -570,6 +570,10 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             if (!activeSlotCommitted)
             {
                 ReleaseActiveSlot();
+                if (!IsShuttingDownOrDisposed)
+                {
+                    SignalCapacityAvailable();
+                }
             }
         }
     }
@@ -631,7 +635,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 RetireObject(unwrapped, ObjectRetirementReason.ValidationFailed);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -653,7 +657,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             RetireObject(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded);
-            SignalOnReturn();
+            SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -735,7 +739,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -760,7 +764,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 Logger?.LogWarning(PoolConstants.Messages.ValidationFailed);
                 await RetireObjectAsync(unwrapped, ObjectRetirementReason.ValidationFailed).ConfigureAwait(false);
-                SignalOnReturn();
+                SignalCapacityAvailable();
                 statistics.IncrementReturned();
                 statistics.CurrentActiveObjects = ActiveLeaseCount;
                 statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -783,7 +787,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             Logger?.LogDebug(PoolConstants.Messages.PoolAtMaxSize);
             await RetireObjectAsync(unwrapped, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
-            SignalOnReturn();
+            SignalCapacityAvailable();
             statistics.IncrementReturned();
             statistics.CurrentActiveObjects = ActiveLeaseCount;
             statistics.CurrentAvailableObjects = this.AvailableObjects.Count;
@@ -857,45 +861,34 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     }
 
     /// <summary>
-    /// Warms up the pool by creating objects up to the target size.
+    /// Warms up the pool by creating objects up to the target size with bounded parallelism,
+    /// thread-safe status tracking, ownership registration, lifecycle hooks, eviction tracking,
+    /// and shutdown/cancellation coordination.
+    /// <para>
+    /// Overlapping concurrent calls to <see cref="WarmUpAsync"/> are rejected with
+    /// <see cref="PoolErrorKind.WarmupInProgress"/>. When the pool already satisfies
+    /// <paramref name="targetSize"/>, the operation succeeds idempotently with
+    /// <see cref="WarmupState.Completed"/>. When some (but not all) factory invocations fail,
+    /// warm-up records all errors, sets <see cref="WarmupStatus.State"/> to
+    /// <see cref="WarmupState.PartiallyCompleted"/> (<see cref="WarmupStatus.IsWarmedUp"/> = <c>false</c>),
+    /// and returns success so callers can inspect the status snapshot; when every factory invocation
+    /// fails, warm-up fails with <see cref="PoolErrorKind.FactoryFailure"/>.
+    /// </para>
     /// </summary>
-    /// <param name="targetSize">The desired number of objects in the pool after warm-up.</param>
+    /// <param name="targetSize">The desired number of available objects in the pool after warm-up.</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>An <see cref="ExtendedResult{Unit, Error}"/> indicating success or failure.</returns>
-    public async Task<ExtendedResult<Unit,Error>> WarmUpAsync(int targetSize, CancellationToken cancellationToken = default)
+    public async Task<ExtendedResult<Unit, Error>> WarmUpAsync(int targetSize, CancellationToken cancellationToken = default)
     {
+        if (targetSize < 0)
+        {
+            return Error.New("Target size must be non-negative.", ErrorKind.InvalidInput);
+        }
+
         if (IsShuttingDownOrDisposed)
         {
             return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
         }
-
-        if (_factory is null)
-        {
-            Logger?.LogWarning("Cannot warm up pool: no factory method provided");
-            _warmupStatus.Errors.Add("No factory method available");
-            return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, "No factory method available");
-        }
-
-        var stopwatch = Stopwatch.StartNew();
-        var currentSize = AvailableObjects.Count;
-        var objectsToCreate = Math.Min(targetSize - currentSize, Configuration.MaxPoolSize - currentSize);
-
-        if (objectsToCreate <= 0)
-        {
-            Logger?.LogInformation("Pool already at target size: {CurrentSize}/{TargetSize}", currentSize, targetSize);
-            _warmupStatus.IsWarmedUp = true;
-            _warmupStatus.ObjectsCreated = 0;
-            _warmupStatus.TargetSize = targetSize;
-            return Error.New("Pool already at target size");
-        }
-
-        _warmupStatus = new WarmupStatus
-        {
-            TargetSize = targetSize,
-            ObjectsCreated = 0
-        };
-
-        Logger?.LogInformation("Starting pool warm-up: creating {Count} objects", objectsToCreate);
 
         CancellationTokenSource linkedCts;
         lock (_warmupStateLock)
@@ -905,113 +898,250 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
             }
 
-            _warmupInFlight++;
+            if (_warmupInFlight > 0)
+            {
+                return PoolErrorExtensions.Create(
+                    PoolErrorKind.WarmupInProgress,
+                    "A warm-up operation is already in progress.");
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                _warmupStatus = new WarmupStatus
+                {
+                    State = WarmupState.Cancelled,
+                    IsWarmedUp = false,
+                    TargetSize = targetSize,
+                    ObjectsCreated = 0,
+                    CompletedAt = DateTime.UtcNow
+                };
+                return Error.New("Pool warm-up cancelled", ErrorKind.Interrupted);
+            }
+
+            if (_factory is null)
+            {
+                Logger?.LogWarning("Cannot warm up pool: no factory method provided");
+                _warmupStatus = new WarmupStatus
+                {
+                    State = WarmupState.Failed,
+                    IsWarmedUp = false,
+                    TargetSize = targetSize,
+                    ObjectsCreated = 0,
+                    CompletedAt = DateTime.UtcNow,
+                    Errors = ["No factory method available"]
+                };
+                return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, "No factory method available");
+            }
+
+            _warmupInFlight = 1;
             linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
         }
 
-        var batchSize = Math.Min(Environment.ProcessorCount * 2, objectsToCreate);
-        var tasks = new List<Task<T?>>();
+        var stopwatch = Stopwatch.StartNew();
+        var effectiveTarget = Math.Min(targetSize, Configuration.MaxPoolSize);
+        var currentSize = AvailableObjects.Count;
+        var objectsToCreate = effectiveTarget - currentSize;
+
+        var createdCount = 0;
+        var errorCount = 0;
+        var circuitBreakerOpened = false;
+        string? circuitBreakerMessage = null;
+        var errors = new List<string>();
 
         try
         {
-            for (int i = 0; i < objectsToCreate && !linkedCts.IsCancellationRequested && !IsShuttingDownOrDisposed; i++)
+            if (objectsToCreate <= 0)
             {
-                tasks.Add(Task.Run(() =>
+                stopwatch.Stop();
+                Logger?.LogInformation("Pool already at target size: {CurrentSize}/{TargetSize}", currentSize, effectiveTarget);
+                lock (_warmupStateLock)
                 {
-                    if (IsShuttingDownOrDisposed || linkedCts.IsCancellationRequested)
+                    _warmupStatus = new WarmupStatus
                     {
-                        return null;
+                        State = WarmupState.Completed,
+                        IsWarmedUp = true,
+                        ObjectsCreated = 0,
+                        TargetSize = effectiveTarget,
+                        WarmupDuration = stopwatch.Elapsed,
+                        CompletedAt = DateTime.UtcNow
+                    };
+                }
+
+                return Unit.Value;
+            }
+
+            lock (_warmupStateLock)
+            {
+                _warmupStatus = new WarmupStatus
+                {
+                    State = WarmupState.InProgress,
+                    IsWarmedUp = false,
+                    TargetSize = effectiveTarget,
+                    ObjectsCreated = 0
+                };
+            }
+
+            Logger?.LogInformation("Starting pool warm-up: creating {Count} objects (target {Target})", objectsToCreate, effectiveTarget);
+
+            var maxParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount * 2, objectsToCreate));
+            var remainingToAttempt = objectsToCreate;
+
+            while (remainingToAttempt > 0 &&
+                   !linkedCts.IsCancellationRequested &&
+                   !IsShuttingDownOrDisposed &&
+                   !circuitBreakerOpened)
+            {
+                // Avoid creating unnecessary tasks if concurrent returns already satisfied the target.
+                var availableNow = AvailableObjects.Count;
+                var stillNeeded = Math.Min(remainingToAttempt, Math.Max(0, effectiveTarget - availableNow));
+                if (stillNeeded <= 0)
+                {
+                    break;
+                }
+
+                var batchCount = Math.Min(maxParallelism, stillNeeded);
+                remainingToAttempt -= batchCount;
+
+                var batchTasks = new Task<WarmupItemResult>[batchCount];
+                for (var i = 0; i < batchCount; i++)
+                {
+                    batchTasks[i] = Task.Run(() => CreateWarmupItem(linkedCts.Token));
+                }
+
+                var batchResults = await Task.WhenAll(batchTasks).ConfigureAwait(false);
+
+                foreach (var item in batchResults)
+                {
+                    if (item.CircuitBreakerOpened)
+                    {
+                        circuitBreakerOpened = true;
+                        circuitBreakerMessage ??= item.ErrorMessage;
                     }
 
+                    if (item.ErrorMessage is not null)
+                    {
+                        errorCount++;
+                        errors.Add(item.ErrorMessage);
+                    }
+
+                    if (item.Instance is null)
+                    {
+                        continue;
+                    }
+
+                    var instance = item.Instance;
+
+                    // 1. Atomically claim reference ownership BEFORE any hook/tracking/publication.
+                    //    If duplicate, DO NOT dispose (already owned by the pool).
+                    if (!TryClaimReferenceOwnership(instance))
+                    {
+                        Logger?.LogError("Factory returned a duplicate reference instance during warm-up.");
+                        errorCount++;
+                        errors.Add("Factory returned a duplicate reference instance already owned by the pool.");
+                        continue;
+                    }
+
+                    // 2. If shutdown or caller cancellation occurred while creating this batch,
+                    //    retire the newly owned resource exactly once instead of publishing it.
+                    if (IsShuttingDownOrDisposed || cancellationToken.IsCancellationRequested)
+                    {
+                        await RetireObjectAsync(instance, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // 3. Execute OnCreate hook and register eviction metadata BEFORE publishing to consumers.
                     try
                     {
-                        // Use circuit breaker protection during warm-up
-                        if (_circuitBreaker != null)
-                        {
-                            return _circuitBreaker.Execute(() => _factory.Invoke());
-                        }
-                        return _factory.Invoke();
-                    }
-                    catch (CircuitBreakerOpenException)
-                    {
-                        throw;
+                        _lifecycleHookManager?.ExecuteOnCreate(instance);
                     }
                     catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
-                        Logger?.LogError(ex, "Error creating object during warm-up");
-                        _warmupStatus.Errors.Add($"Factory error: {ex.Message}");
-                        return null;
+                        Logger?.LogError(ex, "OnCreate lifecycle hook failed during warm-up; retiring object.");
+                        errorCount++;
+                        errors.Add($"Lifecycle hook error: {ex.Message}");
+                        await RetireObjectAsync(instance, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                        continue;
                     }
-                }));
 
-                // Process in batches to avoid overwhelming the system
-                if (tasks.Count >= batchSize || i == objectsToCreate - 1)
-                {
-                    var results = await Task.WhenAll(tasks).ConfigureAwait(false);
-                    tasks.Clear();
+                    _evictionManager?.TrackObject(instance);
 
-                    foreach (var newObj in results.Where(o => o != null))
+                    // 4. Atomically reserve an available pool slot (enforcing MaxPoolSize).
+                    if (!TryReserveAvailableSlot())
                     {
-                        // Atomically claim ownership; reject duplicates WITHOUT disposing the already-owned instance.
-                        if (!TryClaimReferenceOwnership(newObj!))
-                        {
-                            Logger?.LogError("Factory returned a duplicate reference instance during warm-up.");
-                            _warmupStatus.Errors.Add("Factory returned a duplicate reference instance already owned by the pool.");
-                            continue;
-                        }
+                        await RetireObjectAsync(instance, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
+                        continue;
+                    }
 
-                        if (IsShuttingDownOrDisposed)
-                        {
-                            await RetireObjectAsync(newObj!, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
-                            continue;
-                        }
+                    // 5. Publish to AvailableObjects and guard against concurrent shutdown.
+                    AvailableObjects.Push(instance);
+                    if (IsShuttingDownOrDisposed)
+                    {
+                        await DrainAvailableObjectsAsync().ConfigureAwait(false);
+                        continue;
+                    }
 
-                        if (!TryReserveAvailableSlot())
-                        {
-                            await RetireObjectAsync(newObj!, ObjectRetirementReason.MaxPoolSizeExceeded).ConfigureAwait(false);
-                            continue;
-                        }
+                    SignalOnReturn();
+                    createdCount++;
 
-                        AvailableObjects.Push(newObj!);
-                        if (IsShuttingDownOrDisposed)
-                        {
-                            await DrainAvailableObjectsAsync().ConfigureAwait(false);
-                            continue;
-                        }
-
-                        SignalAvailability();
-                        _evictionManager?.TrackObject(newObj!);
-                        _warmupStatus.ObjectsCreated++;
+                    lock (_warmupStateLock)
+                    {
+                        _warmupStatus.ObjectsCreated = createdCount;
+                        _warmupStatus.Errors = [.. errors];
                     }
                 }
             }
 
-            // Drain any remaining scheduled tasks if the loop exited early due to cancellation/shutdown.
-            if (tasks.Count > 0)
+            stopwatch.Stop();
+
+            if (IsShuttingDownOrDisposed)
             {
-                var remaining = await Task.WhenAll(tasks).ConfigureAwait(false);
-                tasks.Clear();
-                foreach (var newObj in remaining.Where(o => o != null))
-                {
-                    if (TryClaimReferenceOwnership(newObj!))
-                    {
-                        await RetireObjectAsync(newObj!, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
-                    }
-                }
+                SetFinalWarmupStatus(WarmupState.Failed, isWarmedUp: false, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
             }
-        }
-        catch (OperationCanceledException)
-        {
-            Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", _warmupStatus.ObjectsCreated);
-            return IsShuttingDownOrDisposed
-                ? PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed")
-                : Error.New("Pool warm-up cancelled");
-        }
-        catch (CircuitBreakerOpenException ex)
-        {
-            Logger?.LogWarning("Pool warm-up interrupted by circuit breaker: {Message}", ex.Message);
-            _warmupStatus.Errors.Add($"Circuit breaker open: {ex.Message}");
-            return PoolErrorExtensions.Create(PoolErrorKind.CircuitBreakerOpen, $"Circuit breaker open: {ex.Message}");
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", createdCount);
+                SetFinalWarmupStatus(WarmupState.Cancelled, isWarmedUp: false, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+                return Error.New("Pool warm-up cancelled", ErrorKind.Interrupted);
+            }
+
+            if (circuitBreakerOpened)
+            {
+                var cbState = createdCount > 0 ? WarmupState.PartiallyCompleted : WarmupState.Failed;
+                var msg = circuitBreakerMessage ?? "Circuit breaker is open";
+                Logger?.LogWarning("Pool warm-up interrupted by circuit breaker: {Message}", msg);
+                SetFinalWarmupStatus(cbState, isWarmedUp: false, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+                return PoolErrorExtensions.Create(PoolErrorKind.CircuitBreakerOpen, msg);
+            }
+
+            if (createdCount == 0 && errorCount > 0)
+            {
+                Logger?.LogWarning("Pool warm-up failed: all factory invocations failed ({Errors} errors)", errorCount);
+                SetFinalWarmupStatus(WarmupState.Failed, isWarmedUp: false, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+                return PoolErrorExtensions.Create(PoolErrorKind.FactoryFailure, "Pool warm-up failed: all factory invocations failed.");
+            }
+
+            var targetAchieved = createdCount >= objectsToCreate || AvailableObjects.Count >= effectiveTarget;
+            if (!targetAchieved || errorCount > 0)
+            {
+                Logger?.LogWarning(
+                    "Pool warm-up partially completed: created {Created}/{Requested} objects ({Errors} errors) in {Duration}ms",
+                    createdCount,
+                    objectsToCreate,
+                    errorCount,
+                    stopwatch.ElapsedMilliseconds);
+                SetFinalWarmupStatus(WarmupState.PartiallyCompleted, isWarmedUp: false, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+                return Unit.Value;
+            }
+
+            SetFinalWarmupStatus(WarmupState.Completed, isWarmedUp: true, createdCount, effectiveTarget, stopwatch.Elapsed, errors);
+            Logger?.LogInformation(
+                "Pool warm-up completed: created {Created}/{Target} objects in {Duration}ms",
+                createdCount,
+                effectiveTarget,
+                stopwatch.ElapsedMilliseconds);
+            return Unit.Value;
         }
         finally
         {
@@ -1019,8 +1149,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             CancellationTokenSource? ctsToDispose = null;
             lock (_warmupStateLock)
             {
-                _warmupInFlight--;
-                if (_warmupInFlight == 0 && IsShuttingDownOrDisposed && !_shutdownCtsDisposed)
+                _warmupInFlight = 0;
+                if (IsShuttingDownOrDisposed && !_shutdownCtsDisposed)
                 {
                     _shutdownCtsDisposed = true;
                     ctsToDispose = _shutdownCts;
@@ -1029,35 +1159,64 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
             ctsToDispose?.Dispose();
         }
-
-        if (IsShuttingDownOrDisposed)
-        {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed");
-        }
-
-        if (cancellationToken.IsCancellationRequested)
-        {
-            Logger?.LogInformation("Pool warm-up cancelled after creating {Created} objects", _warmupStatus.ObjectsCreated);
-            return Error.New("Pool warm-up cancelled");
-        }
-
-        stopwatch.Stop();
-        _warmupStatus.WarmupDuration = stopwatch.Elapsed;
-        _warmupStatus.IsWarmedUp = true;
-        _warmupStatus.CompletedAt = DateTime.UtcNow;
-
-        Logger?.LogInformation(
-            "Pool warm-up completed: created {Created}/{Target} objects in {Duration}ms",
-            _warmupStatus.ObjectsCreated,
-            targetSize,
-            stopwatch.ElapsedMilliseconds);
-        return Unit.Value;
     }
 
+    private WarmupItemResult CreateWarmupItem(CancellationToken linkedToken)
+    {
+        if (IsShuttingDownOrDisposed || linkedToken.IsCancellationRequested)
+        {
+            return default;
+        }
+
+        try
+        {
+            var created = _circuitBreaker is not null
+                ? _circuitBreaker.Execute(() => _factory!.Invoke())
+                : _factory!.Invoke();
+
+            return new WarmupItemResult(created, ErrorMessage: null, CircuitBreakerOpened: false);
+        }
+        catch (CircuitBreakerOpenException ex)
+        {
+            return new WarmupItemResult(null, $"Circuit breaker open: {ex.Message}", CircuitBreakerOpened: true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Logger?.LogError(ex, "Error creating object during warm-up");
+            return new WarmupItemResult(null, $"Factory error: {ex.Message}", CircuitBreakerOpened: false);
+        }
+    }
+
+    private void SetFinalWarmupStatus(
+        WarmupState state,
+        bool isWarmedUp,
+        int createdCount,
+        int targetSize,
+        TimeSpan duration,
+        List<string> errors)
+    {
+        lock (_warmupStateLock)
+        {
+            _warmupStatus = new WarmupStatus
+            {
+                State = state,
+                IsWarmedUp = isWarmedUp,
+                ObjectsCreated = createdCount,
+                TargetSize = targetSize,
+                WarmupDuration = duration,
+                CompletedAt = DateTime.UtcNow,
+                Errors = [.. errors]
+            };
+        }
+    }
+
+    private readonly record struct WarmupItemResult(T? Instance, string? ErrorMessage, bool CircuitBreakerOpened);
+
     /// <summary>
-    /// Warms up the pool to a percentage of maximum capacity
+    /// Warms up the pool to a percentage of maximum capacity, following the same lifecycle and
+    /// error handling rules as <see cref="WarmUpAsync"/>.
     /// </summary>
-    public async Task<ExtendedResult<Unit,Error>> WarmUpToPercentageAsync(double targetPercentage, CancellationToken cancellationToken = default)
+    public async Task<ExtendedResult<Unit, Error>> WarmUpToPercentageAsync(double targetPercentage, CancellationToken cancellationToken = default)
     {
         if (IsShuttingDownOrDisposed)
         {
@@ -1066,7 +1225,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         if (targetPercentage < 0 || targetPercentage > 100)
         {
-            return Error.New("Target percentage must be between 0 and 100");
+            return Error.New("Target percentage must be between 0 and 100", ErrorKind.InvalidInput);
         }
 
         var maxSize = Configuration.MaxPoolSize == int.MaxValue
@@ -1074,16 +1233,27 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             : Configuration.MaxPoolSize;
 
         var targetSize = (int)Math.Ceiling(maxSize * (targetPercentage / 100.0));
-        var warmUpResult = await WarmUpAsync(targetSize, cancellationToken);
-        return warmUpResult;
+        return await WarmUpAsync(targetSize, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Gets the current warm-up status
+    /// Gets a consistent, thread-safe snapshot of the current warm-up status.
     /// </summary>
     public WarmupStatus GetWarmupStatus()
     {
-        return _warmupStatus;
+        lock (_warmupStateLock)
+        {
+            return new WarmupStatus
+            {
+                State = _warmupStatus.State,
+                IsWarmedUp = _warmupStatus.IsWarmedUp,
+                ObjectsCreated = _warmupStatus.ObjectsCreated,
+                TargetSize = _warmupStatus.TargetSize,
+                WarmupDuration = _warmupStatus.WarmupDuration,
+                CompletedAt = _warmupStatus.CompletedAt,
+                Errors = [.. _warmupStatus.Errors]
+            };
+        }
     }
 
     private void CancelAndTryDisposeShutdownCts()

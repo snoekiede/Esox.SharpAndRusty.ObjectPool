@@ -1,6 +1,23 @@
 namespace Esox.SharpAndRusty.ObjectPool.Pools;
 
 /// <summary>
+/// Categories of pool state transitions that an asynchronous waiter is waiting for.
+/// Used to deliver targeted notifications without spinning or thundering herds.
+/// </summary>
+[Flags]
+internal enum WaiterInterest
+{
+    /// <summary>A pooled object has been returned or added to <c>AvailableObjects</c>.</summary>
+    ResourceAvailable = 1,
+
+    /// <summary>An active capacity slot has been released (return or failed acquisition rollback).</summary>
+    CapacityAvailable = 2,
+
+    /// <summary>Temporarily popped objects from a concurrent query scan have been restored.</summary>
+    ScanRestored = 4
+}
+
+/// <summary>
 /// Asynchronous waiter queue that wakes waiting callers without accumulating permits.
 /// Synchronous returns incur zero allocations and zero permit buildup when no waiters are queued.
 /// </summary>
@@ -11,7 +28,7 @@ internal sealed class AsyncWaiterQueue : IDisposable
 #else
     private readonly object _syncLock = new();
 #endif
-    private readonly LinkedList<TaskCompletionSource<bool>> _waiters = new();
+    private readonly LinkedList<WaiterNode> _waiters = new();
     private int _waiterCount;
     private volatile bool _disposed;
 
@@ -21,34 +38,36 @@ internal sealed class AsyncWaiterQueue : IDisposable
     public int WaiterCount => Volatile.Read(ref _waiterCount);
 
     /// <summary>
-    /// Enqueues a new waiter. Callers MUST re-check the guarded condition after calling
-    /// <see cref="Enqueue"/> to prevent lost wakeups.
+    /// Enqueues a new waiter with the specified <paramref name="interest"/>.
+    /// Callers MUST re-check the guarded condition after calling <see cref="Enqueue"/>
+    /// to prevent lost wakeups.
     /// </summary>
-    public WaiterRegistration Enqueue()
+    public WaiterRegistration Enqueue(WaiterInterest interest = WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable)
     {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        LinkedListNode<TaskCompletionSource<bool>>? node = null;
+        var waiterNode = new WaiterNode(interest);
+        LinkedListNode<WaiterNode>? listNode = null;
 
         lock (_syncLock)
         {
             if (_disposed)
             {
-                tcs.TrySetResult(false);
+                waiterNode.Tcs.TrySetResult(false);
             }
             else
             {
-                node = _waiters.AddLast(tcs);
+                listNode = _waiters.AddLast(waiterNode);
                 Interlocked.Increment(ref _waiterCount);
             }
         }
 
-        return new WaiterRegistration(this, tcs, node);
+        return new WaiterRegistration(this, waiterNode, listNode);
     }
 
     /// <summary>
-    /// Wakes a single queued waiter, if any. Zero-allocation no-op when no waiters are present.
+    /// Wakes a single queued waiter matching <paramref name="signal"/>, if any.
+    /// Zero-allocation no-op when no waiters are present.
     /// </summary>
-    public void SignalOne()
+    public void SignalOne(WaiterInterest signal = WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable)
     {
         if (Volatile.Read(ref _waiterCount) == 0)
         {
@@ -57,15 +76,20 @@ internal sealed class AsyncWaiterQueue : IDisposable
 
         while (true)
         {
-            TaskCompletionSource<bool>? toWake = null;
+            WaiterNode? toWake = null;
 
             lock (_syncLock)
             {
-                if (_waiters.First is { } first)
+                for (var current = _waiters.First; current is not null; current = current.Next)
                 {
-                    toWake = first.Value;
-                    _waiters.RemoveFirst();
-                    Interlocked.Decrement(ref _waiterCount);
+                    if ((current.Value.Interest & signal) != 0)
+                    {
+                        toWake = current.Value;
+                        toWake.WokenBy = signal;
+                        _waiters.Remove(current);
+                        Interlocked.Decrement(ref _waiterCount);
+                        break;
+                    }
                 }
             }
 
@@ -74,8 +98,8 @@ internal sealed class AsyncWaiterQueue : IDisposable
                 return;
             }
 
-            // If this waiter was cancelled concurrently, loop and wake the next one.
-            if (toWake.TrySetResult(true))
+            // If this waiter was cancelled concurrently, loop and wake the next matching waiter.
+            if (toWake.Tcs.TrySetResult(true))
             {
                 return;
             }
@@ -83,52 +107,61 @@ internal sealed class AsyncWaiterQueue : IDisposable
     }
 
     /// <summary>
-    /// Wakes all currently queued waiters once (without waking waiters enqueued afterwards).
+    /// Wakes all currently queued waiters matching <paramref name="signal"/> once
+    /// (without waking waiters enqueued afterwards).
     /// </summary>
-    public void SignalAll()
+    public void SignalAll(WaiterInterest signal = WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable)
     {
         if (Volatile.Read(ref _waiterCount) == 0)
         {
             return;
         }
 
-        List<TaskCompletionSource<bool>>? toWake = null;
+        List<WaiterNode>? toWake = null;
 
         lock (_syncLock)
         {
             if (_waiters.Count > 0)
             {
-                toWake = new List<TaskCompletionSource<bool>>(_waiters.Count);
-                while (_waiters.First is { } first)
+                var current = _waiters.First;
+                while (current is not null)
                 {
-                    toWake.Add(first.Value);
-                    _waiters.RemoveFirst();
-                    Interlocked.Decrement(ref _waiterCount);
+                    var next = current.Next;
+                    if ((current.Value.Interest & signal) != 0)
+                    {
+                        toWake ??= new List<WaiterNode>(_waiters.Count);
+                        current.Value.WokenBy = signal;
+                        toWake.Add(current.Value);
+                        _waiters.Remove(current);
+                        Interlocked.Decrement(ref _waiterCount);
+                    }
+
+                    current = next;
                 }
             }
         }
 
         if (toWake is not null)
         {
-            foreach (var tcs in toWake)
+            foreach (var waiter in toWake)
             {
-                tcs.TrySetResult(true);
+                waiter.Tcs.TrySetResult(true);
             }
         }
     }
 
-    private void TryRemove(LinkedListNode<TaskCompletionSource<bool>>? node)
+    private void TryRemove(LinkedListNode<WaiterNode>? listNode)
     {
-        if (node is null)
+        if (listNode is null)
         {
             return;
         }
 
         lock (_syncLock)
         {
-            if (node.List == _waiters)
+            if (listNode.List == _waiters)
             {
-                _waiters.Remove(node);
+                _waiters.Remove(listNode);
                 Interlocked.Decrement(ref _waiterCount);
             }
         }
@@ -136,7 +169,7 @@ internal sealed class AsyncWaiterQueue : IDisposable
 
     public void Dispose()
     {
-        List<TaskCompletionSource<bool>>? toCancel = null;
+        List<WaiterNode>? toCancel = null;
 
         lock (_syncLock)
         {
@@ -148,7 +181,7 @@ internal sealed class AsyncWaiterQueue : IDisposable
             _disposed = true;
             if (_waiters.Count > 0)
             {
-                toCancel = new List<TaskCompletionSource<bool>>(_waiters.Count);
+                toCancel = new List<WaiterNode>(_waiters.Count);
                 while (_waiters.First is { } first)
                 {
                     toCancel.Add(first.Value);
@@ -160,31 +193,45 @@ internal sealed class AsyncWaiterQueue : IDisposable
 
         if (toCancel is not null)
         {
-            foreach (var tcs in toCancel)
+            foreach (var waiter in toCancel)
             {
-                tcs.TrySetResult(false);
+                waiter.Tcs.TrySetResult(false);
             }
         }
     }
 
+    internal sealed class WaiterNode(WaiterInterest interest)
+    {
+        public readonly TaskCompletionSource<bool> Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly WaiterInterest Interest = interest;
+        public WaiterInterest WokenBy;
+    }
+
     internal readonly struct WaiterRegistration(
         AsyncWaiterQueue queue,
-        TaskCompletionSource<bool> tcs,
-        LinkedListNode<TaskCompletionSource<bool>>? node)
+        WaiterNode waiterNode,
+        LinkedListNode<WaiterNode>? listNode)
     {
-        public Task<bool> Task => tcs.Task;
+        public Task<bool> Task => waiterNode.Tcs.Task;
 
         /// <summary>
-        /// Cancels this waiter registration. If a signal already claimed and woke this waiter,
-        /// forwards the signal to the next waiter when <paramref name="forwardSignalIfAlreadyWoken"/> is true.
+        /// Cancels this waiter registration and removes it from the queue.
+        /// If a signal already claimed and woke this waiter, forwards that signal to the next
+        /// matching waiter when <paramref name="forwardSignalIfAlreadyWoken"/> is true.
         /// </summary>
         public void Cancel(bool forwardSignalIfAlreadyWoken)
         {
-            queue.TryRemove(node);
+            queue.TryRemove(listNode);
 
-            if (!tcs.TrySetCanceled() && forwardSignalIfAlreadyWoken && tcs.Task.IsCompletedSuccessfully && tcs.Task.Result)
+            if (!waiterNode.Tcs.TrySetCanceled() &&
+                forwardSignalIfAlreadyWoken &&
+                waiterNode.Tcs.Task.IsCompletedSuccessfully &&
+                waiterNode.Tcs.Task.Result)
             {
-                queue.SignalOne();
+                var signalToForward = waiterNode.WokenBy != 0
+                    ? waiterNode.WokenBy
+                    : WaiterInterest.ResourceAvailable | WaiterInterest.CapacityAvailable;
+                queue.SignalOne(signalToForward);
             }
         }
     }

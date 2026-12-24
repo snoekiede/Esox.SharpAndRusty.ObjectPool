@@ -266,9 +266,14 @@ var warmer = provider.GetRequiredService<IObjectPoolWarmer<HttpClient>>();
 await warmer.WarmUpAsync(20, cancellationToken);
 await warmer.WarmUpToPercentageAsync(75, cancellationToken);
 
-var status = warmer.GetWarmupStatus();
-Console.WriteLine($"Created {status.ObjectsCreated} in {status.WarmupDuration.TotalMilliseconds}ms");
+var status = warmer.GetWarmupStatus(); // thread-safe snapshot
+Console.WriteLine($"State={status.State}, Created {status.ObjectsCreated}/{status.TargetSize} in {status.WarmupDuration.TotalMilliseconds}ms");
 ```
+
+Warm-up semantics:
+- **Idempotent target:** If the pool already holds at least `targetSize` available objects, `WarmUpAsync` returns success with `WarmupState.Completed` (`IsWarmedUp == true`, `ObjectsCreated == 0`).
+- **Partial success:** If some factory invocations fail (or return duplicate references) while at least one object is created, `WarmUpAsync` returns success with `WarmupState.PartiallyCompleted` (`IsWarmedUp == false`) and records all errors in `WarmupStatus.Errors`.
+- **Failure / cancellation / overlap:** When every factory invocation fails (`PoolErrorKind.FactoryFailure`), the circuit breaker opens (`PoolErrorKind.CircuitBreakerOpen`), a warm-up is already running (`PoolErrorKind.WarmupInProgress`), the pool is disposed (`PoolErrorKind.Disposed`), or the caller cancels, `WarmUpAsync` returns a failure `ExtendedResult` and retires any unused resources created during the interrupted batch.
 
 ---
 
