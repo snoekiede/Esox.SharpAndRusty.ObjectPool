@@ -53,6 +53,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     internal Action<CancellationTokenSource>? OnAfterWaiterSignalledForTesting { get; set; }
 
     /// <summary>
+    /// Monotonic clock provider used by <see cref="AcquisitionDeadline"/> in <see cref="GetObjectAsync"/>
+    /// and derived pools. Defaults to <see cref="TimeProvider.System"/> (zero-allocation Stopwatch).
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
+    /// <summary>
     /// Reference-type ownership states tracked in <see cref="_ownedReferences"/>:
     /// <list type="bullet">
     /// <item><description><see cref="ReferenceStateAvailable"/> (0): Idle in <see cref="AvailableObjects"/>.</description></item>
@@ -922,6 +928,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return poolModel;
         }
 
+        var deadline = new AcquisitionDeadline(effectiveTimeout, TimeProvider);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(effectiveTimeout);
 
@@ -933,6 +940,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (timeoutCts.IsCancellationRequested || deadline.IsExpired)
+            {
+                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
+                return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+            }
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
@@ -1005,7 +1018,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            if (timeoutCts.IsCancellationRequested)
+            if (timeoutCts.IsCancellationRequested || deadline.IsExpired)
             {
                 waiter.ForwardSignalIfUnicast();
                 Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);

@@ -470,4 +470,124 @@ public class PostNotificationCancellationTests
         await pool.DisposeAsync();
         tracker.AssertAllRetiredOnceAndValid();
     }
+
+    [Fact(Timeout = 10_000)]
+    public async Task MonotonicDeadline_DelayedTimerCallback_ReturnsTimeoutAndForwardsSignalToNextWaiter()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var resource = tracker.Create();
+        var clock = new ManualMonotonicTimeProvider();
+        await using var pool = new ObjectPool<InstrumentedPooledResource>([resource]);
+        SetTimeProvider(pool, clock);
+
+        var firstSignalled = 0;
+        SetAfterSignalledTimeoutHook(pool, timeoutCts =>
+        {
+            if (Interlocked.Exchange(ref firstSignalled, 1) == 0)
+            {
+                // Advance the monotonic clock past the 2-second deadline WITHOUT cancelling timeoutCts,
+                // simulating a delayed TimerQueue callback under heavy ThreadPool load.
+                Assert.False(timeoutCts.IsCancellationRequested);
+                clock.Advance(TimeSpan.FromSeconds(3));
+            }
+        });
+
+        var holder = pool.GetObject().Unwrap();
+
+        // First waiter has a 2s timeout; second waiter has a 10s timeout (still valid after +3s advance).
+        var expiredWaiter = pool.GetObjectAsync(TimeSpan.FromSeconds(2));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+
+        var survivorWaiter = pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 2, PoolTestSync.DefaultTimeout);
+
+        holder.Dispose();
+
+        var expiredRes = await expiredWaiter.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.Equal(1, Volatile.Read(ref firstSignalled));
+        Assert.True(expiredRes.IsFailure);
+        Assert.Equal(PoolErrorKind.Timeout, expiredRes.TryGetError(out var err) ? err.GetPoolErrorKind() : null);
+
+        var survivorRes = await survivorWaiter.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.True(survivorRes.IsSuccess);
+        using (var lease = survivorRes.Unwrap())
+        {
+            Assert.Same(resource, lease.Unwrap());
+        }
+
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task QueryablePool_MonotonicDeadline_DelayedTimerCallback_ReturnsTimeoutAndAllowsNextWaiterToAcquire()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var resource = tracker.Create();
+        var clock = new ManualMonotonicTimeProvider();
+        await using var pool = new QueryableObjectPool<InstrumentedPooledResource>([resource]);
+        SetTimeProvider(pool, clock);
+
+        var firstSignalled = 0;
+        var clockAdvanceLock = new object();
+        SetAfterSignalledTimeoutHook(pool, timeoutCts =>
+        {
+            // Return broadcasts to both waiters; neither may check its deadline before the clock advances.
+            lock (clockAdvanceLock)
+            {
+                if (firstSignalled == 0)
+                {
+                    Assert.False(timeoutCts.IsCancellationRequested);
+                    clock.Advance(TimeSpan.FromSeconds(45));
+                    firstSignalled = 1;
+                }
+            }
+        });
+
+        var holder = pool.GetObject().Unwrap();
+
+        var expiredWaiter = pool.GetObjectAsync(r => ReferenceEquals(r, resource), TimeSpan.FromSeconds(30));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+
+        var survivorWaiter = pool.GetObjectAsync(r => ReferenceEquals(r, resource), TimeSpan.FromMinutes(2));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 2, PoolTestSync.DefaultTimeout);
+
+        holder.Dispose();
+
+        var expiredRes = await expiredWaiter.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.Equal(1, Volatile.Read(ref firstSignalled));
+        Assert.True(expiredRes.IsFailure);
+        Assert.Equal(PoolErrorKind.Timeout, expiredRes.TryGetError(out var err) ? err.GetPoolErrorKind() : null);
+
+        var survivorRes = await survivorWaiter.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.True(survivorRes.IsSuccess);
+        using (var lease = survivorRes.Unwrap())
+        {
+            Assert.Same(resource, lease.Unwrap());
+        }
+
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    private static void SetTimeProvider<T>(ObjectPool<T> pool, TimeProvider timeProvider) where T : notnull
+    {
+        var prop = typeof(ObjectPool<T>).GetProperty(
+            "TimeProvider",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        prop.SetValue(pool, timeProvider);
+    }
+
+    private sealed class ManualMonotonicTimeProvider : TimeProvider
+    {
+        private long _ticks = TimeSpan.TicksPerSecond * 1000;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+        public void Advance(TimeSpan delta) => Interlocked.Add(ref _ticks, delta.Ticks);
+    }
 }

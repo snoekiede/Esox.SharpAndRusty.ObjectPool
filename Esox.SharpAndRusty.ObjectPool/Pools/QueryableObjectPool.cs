@@ -179,6 +179,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             return ExtendedResult<PoolModel<T>, Error>.Err(lastError);
         }
 
+        var deadline = new AcquisitionDeadline(effectiveTimeout, TimeProvider);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(effectiveTimeout);
 
@@ -190,6 +191,12 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (timeoutCts.IsCancellationRequested || deadline.IsExpired)
+            {
+                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingForObjectMatchingQueryFromPoolAfter, effectiveTimeout);
+                return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+            }
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
@@ -264,7 +271,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            if (timeoutCts.IsCancellationRequested)
+            if (timeoutCts.IsCancellationRequested || deadline.IsExpired)
             {
                 waiter.ForwardSignalIfUnicast();
                 Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingForObjectMatchingQueryFromPoolAfter, effectiveTimeout);

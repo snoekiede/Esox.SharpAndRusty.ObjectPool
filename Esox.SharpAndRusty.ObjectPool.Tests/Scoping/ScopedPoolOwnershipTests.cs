@@ -567,7 +567,7 @@ public class ScopedPoolOwnershipTests
             new ScopedPoolConfiguration
             {
                 EnableAutomaticCleanup = false,
-                ScopeIdleTimeout = TimeSpan.FromMilliseconds(120),
+                ScopeIdleTimeout = TimeSpan.FromMilliseconds(200),
                 DisposePoolsOnCleanup = true
             });
 
@@ -577,12 +577,10 @@ public class ScopedPoolOwnershipTests
         var idlePool = (InstrumentedScopedPool)manager.GetPoolForScope(idleScope);
         var freshPool = (InstrumentedScopedPool)manager.GetPoolForScope(freshScope);
 
-        await Task.Delay(80);
-        // Touch freshScope so its last-access timestamp is well within ScopeIdleTimeout.
+        // Wait until idleScope exceeds ScopeIdleTimeout, then touch freshScope right before cleanup.
+        await Task.Delay(250);
         Assert.Same(freshPool, manager.GetPoolForScope(freshScope));
 
-        await Task.Delay(70);
-        // Now idleScope has been idle ~150ms (> 120ms), while freshScope has been idle ~70ms (< 120ms).
         manager.TriggerCleanup();
 
         Assert.Equal(1, idlePool.DisposeCount);
