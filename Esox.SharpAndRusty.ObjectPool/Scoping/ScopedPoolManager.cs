@@ -1,4 +1,5 @@
-﻿using Esox.SharpAndRusty.ObjectPool.Interfaces;
+﻿using Esox.SharpAndRusty.ObjectPool.Constants;
+using Esox.SharpAndRusty.ObjectPool.Interfaces;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
@@ -12,14 +13,17 @@ namespace Esox.SharpAndRusty.ObjectPool.Scoping;
 /// <typeparam name="T">The type of object in the pools</typeparam>
 public class ScopedPoolManager<T> : IDisposable where T : class
 {
-    private readonly ConcurrentDictionary<PoolScope, IObjectPool<T>> _scopedPools = new();
+    private readonly ConcurrentDictionary<PoolScope, Lazy<IObjectPool<T>>> _scopedPools = new();
     private readonly Func<PoolScope, IObjectPool<T>> _poolFactory;
     private readonly ScopedPoolConfiguration _configuration;
     private readonly ILogger? _logger;
     private readonly Timer? _cleanupTimer;
     private readonly ScopedPoolStatistics _statistics = new();
     private readonly ConcurrentDictionary<PoolScope, DateTime> _lastAccessTimes = new();
-    private bool _disposed;
+    private long _totalScopesCreated;
+    private long _scopesCleanedUp;
+    private int _peakScopes;
+    private int _disposed;
 
     /// <summary>
     /// Creates a new scoped pool manager
@@ -63,45 +67,82 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     public IObjectPool<T> GetPoolForScope(PoolScope scope)
     {
-        if (_disposed)
-            throw new ObjectDisposedException(nameof(ScopedPoolManager<>));
+        ArgumentNullException.ThrowIfNull(scope);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         _lastAccessTimes[scope] = DateTime.UtcNow;
 
-        var pool = _scopedPools.GetOrAdd(scope, s =>
+        var lazyPool = _scopedPools.GetOrAdd(
+            scope,
+            s => new Lazy<IObjectPool<T>>(() => CreatePoolForScope(s), LazyThreadSafetyMode.ExecutionAndPublication));
+
+        IObjectPool<T> pool;
+        try
         {
-            _logger?.LogInformation("Creating new pool for scope: {Scope}", s);
-
-            var newPool = _poolFactory(s);
-
-            _statistics.TotalScopesCreated++;
-            // ActiveScopes will be updated after GetOrAdd completes
-
-            _configuration.OnScopeCreated?.Invoke(s);
-
-            // Check if we're exceeding max scopes
-            if (_scopedPools.Count > _configuration.MaxScopes)
-            {
-                _logger?.LogWarning("Exceeded max scopes ({Max}), triggering cleanup",
-                    _configuration.MaxScopes);
-                Task.Run(() => PerformCleanup(null));
-            }
-
-            return newPool;
-        });
-
-        // Update statistics after pool is added
-        _statistics.ActiveScopes = _scopedPools.Count;
-        if (_statistics.ActiveScopes > _statistics.PeakScopes)
+            pool = lazyPool.Value;
+        }
+        catch
         {
-            _statistics.PeakScopes = _statistics.ActiveScopes;
+            // Remove faulted Lazy so subsequent callers can retry.
+            _scopedPools.TryRemove(new KeyValuePair<PoolScope, Lazy<IObjectPool<T>>>(scope, lazyPool));
+            throw;
         }
 
-        // Track access
-        _statistics.ScopeAccessCounts.TryAdd(scope.Id, 0);
-        _statistics.ScopeAccessCounts[scope.Id]++;
+        // If Dispose() raced with creation, dispose the newly created pool and reject.
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            if (_scopedPools.TryRemove(new KeyValuePair<PoolScope, Lazy<IObjectPool<T>>>(scope, lazyPool)) &&
+                pool is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+
+            throw new ObjectDisposedException(nameof(ScopedPoolManager<>));
+        }
+
+        // Update statistics atomically
+        var activeCount = _scopedPools.Count;
+        _statistics.ActiveScopes = activeCount;
+        UpdatePeakScopes(activeCount);
+
+        // Thread-safe access tracking
+        _statistics.ScopeAccessCounts.AddOrUpdate(scope.Id, 1, static (_, count) => count + 1);
 
         return pool;
+    }
+
+    private IObjectPool<T> CreatePoolForScope(PoolScope scope)
+    {
+        _logger?.LogInformation("Creating new pool for scope: {Scope}", scope);
+
+        var newPool = _poolFactory(scope);
+
+        var created = Interlocked.Increment(ref _totalScopesCreated);
+        _statistics.TotalScopesCreated = created;
+
+        _configuration.OnScopeCreated?.Invoke(scope);
+
+        // Check if we're exceeding max scopes
+        if (_scopedPools.Count > _configuration.MaxScopes)
+        {
+            _logger?.LogWarning("Exceeded max scopes ({Max}), triggering cleanup",
+                _configuration.MaxScopes);
+            Task.Run(() => PerformCleanup(null));
+        }
+
+        return newPool;
+    }
+
+    private void UpdatePeakScopes(int current)
+    {
+        int snapshot;
+        do
+        {
+            snapshot = Volatile.Read(ref _peakScopes);
+            if (current <= snapshot) return;
+        } while (Interlocked.CompareExchange(ref _peakScopes, current, snapshot) != snapshot);
+
+        _statistics.PeakScopes = current;
     }
 
     /// <summary>
@@ -177,7 +218,7 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     private void PerformCleanup(object? state)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
 
         try
         {
@@ -195,11 +236,11 @@ public class ScopedPoolManager<T> : IDisposable where T : class
 
             foreach (var scope in scopesToRemove)
             {
-                if (_scopedPools.TryRemove(scope, out var pool))
+                if (_scopedPools.TryRemove(scope, out var lazyPool))
                 {
                     _logger?.LogInformation("Cleaning up inactive scope: {Scope}", scope);
 
-                    if (_configuration.DisposePoolsOnCleanup && pool is IDisposable disposable)
+                    if (_configuration.DisposePoolsOnCleanup && lazyPool.IsValueCreated && lazyPool.Value is IDisposable disposable)
                     {
                         try
                         {
@@ -212,7 +253,7 @@ public class ScopedPoolManager<T> : IDisposable where T : class
                     }
 
                     _lastAccessTimes.TryRemove(scope, out _);
-                    _statistics.ScopesCleanedUp++;
+                    _statistics.ScopesCleanedUp = Interlocked.Increment(ref _scopesCleanedUp);
                     _statistics.ActiveScopes = _scopedPools.Count;
 
                     _configuration.OnScopeDisposed?.Invoke(scope);
@@ -237,17 +278,17 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     public bool RemoveScope(PoolScope scope)
     {
-        if (_scopedPools.TryRemove(scope, out var pool))
+        if (_scopedPools.TryRemove(scope, out var lazyPool))
         {
             _logger?.LogInformation("Manually removing scope: {Scope}", scope);
 
-            if (_configuration.DisposePoolsOnCleanup && pool is IDisposable disposable)
+            if (_configuration.DisposePoolsOnCleanup && lazyPool.IsValueCreated && lazyPool.Value is IDisposable disposable)
             {
                 disposable.Dispose();
             }
 
             _lastAccessTimes.TryRemove(scope, out _);
-            _statistics.ScopesCleanedUp++;
+            _statistics.ScopesCleanedUp = Interlocked.Increment(ref _scopesCleanedUp);
             _statistics.ActiveScopes = _scopedPools.Count;
 
             _configuration.OnScopeDisposed?.Invoke(scope);
@@ -274,16 +315,16 @@ public class ScopedPoolManager<T> : IDisposable where T : class
 
         // Calculate average objects per scope
         long totalObjects = 0;
-        foreach (var pool in _scopedPools.Values)
+        foreach (var lazyPool in _scopedPools.Values)
         {
-            if (pool is IPoolMetrics metricsPool)
+            if (lazyPool.IsValueCreated && lazyPool.Value is IPoolMetrics metricsPool)
             {
                 var metrics = metricsPool.ExportMetrics();
-                if (metrics.TryGetValue("objectpool_active_current", out var active))
+                if (metrics.TryGetValue(PoolConstants.Metrics.ActiveCurrent, out var active))
                 {
                     totalObjects += Convert.ToInt64(active);
                 }
-                if (metrics.TryGetValue("objectpool_available_current", out var available))
+                if (metrics.TryGetValue(PoolConstants.Metrics.AvailableCurrent, out var available))
                 {
                     totalObjects += Convert.ToInt64(available);
                 }
@@ -303,7 +344,9 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     public Dictionary<string, object>? GetScopeStatistics(PoolScope scope)
     {
-        if (_scopedPools.TryGetValue(scope, out var pool) && pool is IPoolMetrics metricsPool)
+        if (_scopedPools.TryGetValue(scope, out var lazyPool) &&
+            lazyPool.IsValueCreated &&
+            lazyPool.Value is IPoolMetrics metricsPool)
         {
             var stats = metricsPool.ExportMetrics();
             stats["scope_id"] = scope.Id;
@@ -333,13 +376,15 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     public void Dispose()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         _cleanupTimer?.Dispose();
 
-        foreach (var kvp in _scopedPools)
+        foreach (var key in _scopedPools.Keys)
         {
-            if (kvp.Value is IDisposable disposable)
+            if (_scopedPools.TryRemove(key, out var lazyPool) &&
+                lazyPool.IsValueCreated &&
+                lazyPool.Value is IDisposable disposable)
             {
                 try
                 {
@@ -347,14 +392,12 @@ public class ScopedPoolManager<T> : IDisposable where T : class
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
-                    _logger?.LogError(ex, "Error disposing pool for scope: {Scope}", kvp.Key);
+                    _logger?.LogError(ex, "Error disposing pool for scope: {Scope}", key);
                 }
             }
         }
 
-        _scopedPools.Clear();
         _lastAccessTimes.Clear();
-        _disposed = true;
 
         _logger?.LogInformation("Scoped pool manager disposed");
     }

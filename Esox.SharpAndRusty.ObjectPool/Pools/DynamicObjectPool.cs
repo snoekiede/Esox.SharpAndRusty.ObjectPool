@@ -384,6 +384,10 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                             {
                                 DrainAvailableObjects();
                             }
+                            else
+                            {
+                                SignalAllAvailability();
+                            }
                         }
                     }
 
@@ -462,7 +466,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         if (_circuitBreaker is not null)
         {
-            if (_circuitBreaker.TryExecuteInternal(GetObjectInternal, out var cbResult, out var cbEx))
+            if (_circuitBreaker.TryExecuteInternal(
+                GetObjectInternal,
+                out var cbResult,
+                out var cbEx,
+                shouldRecordSuccess: static r => r.IsSuccess))
             {
                 return cbResult;
             }

@@ -89,10 +89,18 @@ public class ObjectMetadata
     /// </summary>
     public DateTime? LastReturnedAt { get; set; }
 
+    private int _accessCount;
+
     /// <summary>
     /// The number of times the object has been accessed
     /// </summary>
-    public int AccessCount { get; set; }
+    public int AccessCount
+    {
+        get => Volatile.Read(ref _accessCount);
+        set => Volatile.Write(ref _accessCount, value);
+    }
+
+    internal int IncrementAccessCount() => Interlocked.Increment(ref _accessCount);
 
     /// <summary>
     /// A collection of tags associated with the object
@@ -120,25 +128,47 @@ public class ObjectMetadata
 /// </summary>
 public class EvictionStatistics
 {
+    private long _totalEvictions;
+    private long _ttlEvictions;
+    private long _idleEvictions;
+    private long _customEvictions;
+    private long _evictionRuns;
+
     /// <summary>
     /// Total number of objects evicted
     /// </summary>
-    public long TotalEvictions { get; set; }
+    public long TotalEvictions
+    {
+        get => Interlocked.Read(ref _totalEvictions);
+        set => Interlocked.Exchange(ref _totalEvictions, value);
+    }
 
     /// <summary>
     /// Number of evictions due to TTL expiration
     /// </summary>
-    public long TtlEvictions { get; set; }
+    public long TtlEvictions
+    {
+        get => Interlocked.Read(ref _ttlEvictions);
+        set => Interlocked.Exchange(ref _ttlEvictions, value);
+    }
 
     /// <summary>
     /// Number of evictions due to idle timeout
     /// </summary>
-    public long IdleEvictions { get; set; }
+    public long IdleEvictions
+    {
+        get => Interlocked.Read(ref _idleEvictions);
+        set => Interlocked.Exchange(ref _idleEvictions, value);
+    }
 
     /// <summary>
     /// Number of evictions due to custom predicate
     /// </summary>
-    public long CustomEvictions { get; set; }
+    public long CustomEvictions
+    {
+        get => Interlocked.Read(ref _customEvictions);
+        set => Interlocked.Exchange(ref _customEvictions, value);
+    }
 
     /// <summary>
     /// When the last eviction run occurred
@@ -153,12 +183,27 @@ public class EvictionStatistics
     /// <summary>
     /// Number of eviction runs
     /// </summary>
-    public long EvictionRuns { get; set; }
+    public long EvictionRuns
+    {
+        get => Interlocked.Read(ref _evictionRuns);
+        set => Interlocked.Exchange(ref _evictionRuns, value);
+    }
 
     /// <summary>
     /// Average evictions per run
     /// </summary>
-    public double AverageEvictionsPerRun => EvictionRuns > 0
-        ? (double)TotalEvictions / EvictionRuns
-        : 0;
+    public double AverageEvictionsPerRun
+    {
+        get
+        {
+            var runs = EvictionRuns;
+            return runs > 0 ? (double)TotalEvictions / runs : 0;
+        }
+    }
+
+    internal void IncrementTotalEvictions() => Interlocked.Increment(ref _totalEvictions);
+    internal void IncrementTtlEvictions() => Interlocked.Increment(ref _ttlEvictions);
+    internal void IncrementIdleEvictions() => Interlocked.Increment(ref _idleEvictions);
+    internal void IncrementCustomEvictions() => Interlocked.Increment(ref _customEvictions);
+    internal void IncrementEvictionRuns() => Interlocked.Increment(ref _evictionRuns);
 }

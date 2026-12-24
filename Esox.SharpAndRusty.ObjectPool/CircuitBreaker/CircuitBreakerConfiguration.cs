@@ -172,6 +172,11 @@ public class CircuitBreakerStatistics
     public bool IsClosed => State == CircuitState.Closed;
 
     /// <summary>
+    /// Configured open duration used to compute <see cref="TimeUntilRetry"/>.
+    /// </summary>
+    internal TimeSpan ConfiguredOpenDuration { get; set; }
+
+    /// <summary>
     /// Time remaining until circuit can transition to half-open
     /// </summary>
     public TimeSpan? TimeUntilRetry
@@ -181,8 +186,8 @@ public class CircuitBreakerStatistics
             if (State != CircuitState.Open || !CircuitOpenedAt.HasValue)
                 return null;
 
-            var elapsed = DateTime.UtcNow - CircuitOpenedAt.Value;
-            return elapsed;
+            var remaining = ConfiguredOpenDuration - (DateTime.UtcNow - CircuitOpenedAt.Value);
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
     }
 }

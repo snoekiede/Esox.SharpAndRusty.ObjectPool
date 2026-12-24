@@ -28,9 +28,9 @@ public sealed class ObjectPoolMeter<T> : IDisposable where T : class
     /// Creates a new OpenTelemetry meter for the object pool
     /// </summary>
     /// <param name="pool">The object pool to monitor</param>
-    /// <param name="meterName">The meter name (default: "EsoxSolutions.ObjectPool")</param>
+    /// <param name="meterName">The meter name (default: "Esox.SharpAndRusty.ObjectPool")</param>
     /// <param name="poolName">Optional pool name for tagging</param>
-    /// <param name="version">Meter version</param>
+    /// <param name="version">Meter version (default: "2.0.0")</param>
     public ObjectPoolMeter(
         IObjectPool<T> pool,
         string? meterName = null,
@@ -42,8 +42,8 @@ public sealed class ObjectPoolMeter<T> : IDisposable where T : class
         _pool = pool;
         _poolName = poolName ?? typeof(T).Name;
         _meter = new Meter(
-            meterName ?? "EsoxSolutions.ObjectPool",
-            version ?? "3.1.0");
+            meterName ?? "Esox.SharpAndRusty.ObjectPool",
+            version ?? "2.0.0");
 
         InitializeMetrics();
     }

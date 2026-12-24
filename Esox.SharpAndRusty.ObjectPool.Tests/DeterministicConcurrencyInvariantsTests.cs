@@ -565,7 +565,7 @@ public class DeterministicConcurrencyInvariantsTests
             {
                 FailureThreshold = 2,
                 SuccessThreshold = 2,
-                OpenDuration = TimeSpan.FromMilliseconds(40)
+                OpenDuration = TimeSpan.FromMilliseconds(250)
             }
         };
 
@@ -601,7 +601,7 @@ public class DeterministicConcurrencyInvariantsTests
         Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
 
         // Wait for OpenDuration to elapse so breaker transitions Open -> HalfOpen -> Closed across 2 factory successes.
-        await Task.Delay(60);
+        await Task.Delay(300);
         Volatile.Write(ref shouldFail, 0);
 
         var recovered1 = await pool.GetObjectAsync(PoolTestSync.DefaultTimeout);

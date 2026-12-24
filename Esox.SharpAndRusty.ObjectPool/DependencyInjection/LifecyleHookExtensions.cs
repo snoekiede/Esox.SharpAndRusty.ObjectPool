@@ -15,9 +15,11 @@ public static class LifecycleHookExtensions
         /// </summary>
         public ObjectPoolBuilder<T> WithLifecycleHooks(Action<LifecycleHooks<T>> configure)
         {
+            ArgumentNullException.ThrowIfNull(configure);
+
             return builder.Configure(config =>
             {
-                var hooks = new LifecycleHooks<T>();
+                var hooks = config.LifecycleHooks as LifecycleHooks<T> ?? new LifecycleHooks<T>();
                 configure(hooks);
                 config.LifecycleHooks = hooks;
             });

@@ -14,7 +14,6 @@ public class EvictionManager<T> : IDisposable where T : notnull
     private readonly EvictionConfiguration _configuration;
     private readonly ConcurrentDictionary<T, ObjectMetadata> _metadata;
     private readonly ILogger? _logger;
-    private readonly Timer? _evictionTimer;
     private readonly EvictionStatistics _statistics = new();
     private volatile bool _disposed;
 
@@ -30,22 +29,6 @@ public class EvictionManager<T> : IDisposable where T : notnull
         _metadata = !typeof(T).IsValueType
             ? new ConcurrentDictionary<T, ObjectMetadata>(ReferenceEqualityComparer<T>.Instance)
             : new ConcurrentDictionary<T, ObjectMetadata>();
-
-        if (_configuration.EnableBackgroundEviction && _configuration.Policy != EvictionPolicy.None)
-        {
-            _evictionTimer = new Timer(
-                RunEviction,
-                null,
-                _configuration.EvictionInterval,
-                _configuration.EvictionInterval);
-
-            _logger?.LogInformation(
-                "Started background eviction with policy: {Policy}, TTL: {TTL}, Idle: {Idle}, Interval: {Interval}",
-                _configuration.Policy,
-                _configuration.TimeToLive,
-                _configuration.IdleTimeout,
-                _configuration.EvictionInterval);
-        }
     }
 
     /// <summary>
@@ -68,7 +51,7 @@ public class EvictionManager<T> : IDisposable where T : notnull
         if (_metadata.TryGetValue(obj, out var metadata))
         {
             metadata.LastAccessedAt = DateTime.UtcNow;
-            metadata.AccessCount++;
+            metadata.IncrementAccessCount();
         }
     }
 
@@ -211,12 +194,12 @@ public class EvictionManager<T> : IDisposable where T : notnull
     /// </summary>
     internal void CommitEviction(T obj, EvictionEvaluation evaluation)
     {
-        if (evaluation.TtlExpired) _statistics.TtlEvictions++;
-        if (evaluation.IdleExpired) _statistics.IdleEvictions++;
-        if (evaluation.CustomEviction) _statistics.CustomEvictions++;
+        if (evaluation.TtlExpired) _statistics.IncrementTtlEvictions();
+        if (evaluation.IdleExpired) _statistics.IncrementIdleEvictions();
+        if (evaluation.CustomEviction) _statistics.IncrementCustomEvictions();
 
         _metadata.TryRemove(obj, out _);
-        _statistics.TotalEvictions++;
+        _statistics.IncrementTotalEvictions();
     }
 
     /// <summary>
@@ -343,7 +326,7 @@ public class EvictionManager<T> : IDisposable where T : notnull
     {
         _statistics.LastEvictionRun = DateTime.UtcNow;
         _statistics.LastEvictionDuration = elapsed;
-        _statistics.EvictionRuns++;
+        _statistics.IncrementEvictionRuns();
 
         if (evictedCount > 0 && _logger is not null && _logger.IsEnabled(LogLevel.Information))
         {
@@ -352,13 +335,6 @@ public class EvictionManager<T> : IDisposable where T : notnull
                 evictedCount,
                 elapsed.TotalMilliseconds);
         }
-    }
-
-    private void RunEviction(object? state)
-    {
-        // This is called by the timer for background eviction
-        // The actual eviction is performed by the pool
-        _logger?.LogDebug("Background eviction triggered");
     }
 
     /// <summary>
@@ -398,7 +374,6 @@ public class EvictionManager<T> : IDisposable where T : notnull
     {
         if (_disposed) return;
 
-        _evictionTimer?.Dispose();
         _metadata.Clear();
         _disposed = true;
 

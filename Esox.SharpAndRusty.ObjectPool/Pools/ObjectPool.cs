@@ -111,11 +111,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// </summary>
     private int _publishedAvailableCount;
 
+    private const int LifecycleRunning = 0;
+    private const int LifecycleDisposingSync = 1;
+    private const int LifecycleDisposingAsync = 2;
+    private const int LifecycleDisposed = 3;
+
     /// <summary>
-    /// Explicit atomic lifecycle state (<see cref="PoolLifecycleState"/>).
-    /// Transitions monotonically: Running (0) -> Disposing (1) -> Disposed (2).
+    /// Explicit atomic lifecycle state encoding both the lifecycle phase and whether shutdown
+    /// was initiated synchronously or asynchronously in a single atomic word.
+    /// Transitions monotonically: Running (0) -> DisposingSync (1) | DisposingAsync (2) -> Disposed (3).
     /// </summary>
-    private int _lifecycleState = (int)PoolLifecycleState.Running;
+    private int _lifecycleState = LifecycleRunning;
 
     /// <summary>
     /// Signals completion of the primary shutdown sequence so concurrent <see cref="DisposeAsync"/> callers
@@ -130,11 +136,6 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly ManualResetEventSlim _shutdownSyncCompletedEvent = new(false);
 
     /// <summary>
-    /// Tracks whether the primary shutdown caller is asynchronous (1) or synchronous (0).
-    /// </summary>
-    private int _shutdownInitiatedAsync;
-
-    /// <summary>
     /// Managed thread ID of the synchronous shutdown initiator, used to avoid re-entrant self-deadlock.
     /// </summary>
     private int _shutdownThreadId = -1;
@@ -142,12 +143,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <summary>
     /// Gets the current internal lifecycle state of the pool.
     /// </summary>
-    internal PoolLifecycleState LifecycleState => (PoolLifecycleState)Volatile.Read(ref _lifecycleState);
+    internal PoolLifecycleState LifecycleState => Volatile.Read(ref _lifecycleState) switch
+    {
+        LifecycleRunning => PoolLifecycleState.Running,
+        LifecycleDisposed => PoolLifecycleState.Disposed,
+        _ => PoolLifecycleState.Disposing
+    };
 
     /// <summary>
     /// Returns <c>true</c> once shutdown has started (<see cref="PoolLifecycleState.Disposing"/> or <see cref="PoolLifecycleState.Disposed"/>).
     /// </summary>
-    protected bool IsShuttingDownOrDisposed => Volatile.Read(ref _lifecycleState) != (int)PoolLifecycleState.Running;
+    protected bool IsShuttingDownOrDisposed => Volatile.Read(ref _lifecycleState) != LifecycleRunning;
 
     /// <summary>
     /// Flag to track if the pool has started shutting down or been disposed. Volatile ensures cross-thread visibility.
@@ -1117,15 +1123,15 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// </summary>
     private bool TryBeginShutdown(bool isAsync)
     {
+        var targetState = isAsync ? LifecycleDisposingAsync : LifecycleDisposingSync;
         if (Interlocked.CompareExchange(
                 ref _lifecycleState,
-                (int)PoolLifecycleState.Disposing,
-                (int)PoolLifecycleState.Running) != (int)PoolLifecycleState.Running)
+                targetState,
+                LifecycleRunning) != LifecycleRunning)
         {
             return false;
         }
 
-        Volatile.Write(ref _shutdownInitiatedAsync, isAsync ? 1 : 0);
         if (!isAsync)
         {
             Volatile.Write(ref _shutdownThreadId, Environment.CurrentManagedThreadId);
@@ -1140,7 +1146,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// </summary>
     private void CompleteShutdown()
     {
-        Volatile.Write(ref _lifecycleState, (int)PoolLifecycleState.Disposed);
+        Volatile.Write(ref _lifecycleState, LifecycleDisposed);
         _shutdownSyncCompletedEvent.Set();
         _shutdownCompletedTcs.TrySetResult();
     }
@@ -1329,7 +1335,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             // If another thread initiated synchronous shutdown, wait for it to finish
             // (avoiding re-entrant self-deadlock and never blocking synchronously on an async DisposeAsync).
-            if (Volatile.Read(ref _shutdownInitiatedAsync) == 0 &&
+            if (Volatile.Read(ref _lifecycleState) == LifecycleDisposingSync &&
                 Environment.CurrentManagedThreadId != Volatile.Read(ref _shutdownThreadId))
             {
                 _shutdownSyncCompletedEvent.Wait();

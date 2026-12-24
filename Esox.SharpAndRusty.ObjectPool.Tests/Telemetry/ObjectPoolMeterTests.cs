@@ -212,7 +212,7 @@ public class ObjectPoolMeterTests
         using var meterListener = new MeterListener();
         meterListener.InstrumentPublished = (instrument, listener) =>
         {
-            if (instrument.Meter.Name == "EsoxSolutions.ObjectPool")
+            if (instrument.Meter.Name == "Esox.SharpAndRusty.ObjectPool")
             {
                 listener.EnableMeasurementEvents(instrument);
                 measurements.Add($"Published: {instrument.Name}");

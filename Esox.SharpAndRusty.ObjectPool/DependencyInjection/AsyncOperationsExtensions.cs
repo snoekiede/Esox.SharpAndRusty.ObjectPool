@@ -55,10 +55,12 @@ public static class AsyncOperationsExtensions
             if (configureHooks == null)
                 throw new ArgumentNullException(nameof(configureHooks));
 
-            var hooks = new Lifecycle.LifecycleHooks<T>();
-            configureHooks(hooks);
-
-            builder.Configure(config => config.LifecycleHooks = hooks);
+            builder.Configure(config =>
+            {
+                var hooks = config.LifecycleHooks as Lifecycle.LifecycleHooks<T> ?? new Lifecycle.LifecycleHooks<T>();
+                configureHooks(hooks);
+                config.LifecycleHooks = hooks;
+            });
             return builder;
         }
     }
