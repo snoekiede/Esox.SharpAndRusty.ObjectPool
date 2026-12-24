@@ -418,6 +418,15 @@ services.AddDynamicObjectPool<MyResource>(sp => new MyResource())
 
 Eviction uses atomic ownership transfer: an object is disposed only after eviction successfully claims it from the available collection, preventing concurrent consumers from receiving a disposed instance.
 
+**Eviction reason propagation (`OnEvict`):** `DynamicObjectPool<T>` propagates the final confirmed `EvictionReason` for every evicted resource (across acquisition-time, background timer, and manual `TriggerEviction()` scans) without re-evaluating predicates. When multiple eviction conditions are simultaneously satisfied, the reported `EvictionReason` follows deterministic precedence:
+
+1. `EvictionReason.CustomPredicateFailed` (custom predicate threw a non-fatal exception; resource conservatively retired)
+2. `EvictionReason.TimeToLive` (absolute TTL expired)
+3. `EvictionReason.IdleTimeout` (idle timeout expired)
+4. `EvictionReason.CustomPredicate` (custom predicate returned `true`)
+
+Eviction statistics (`TtlEvictions`, `IdleEvictions`, `CustomEvictions`) continue to record every satisfied condition independently, while `TotalEvictions` and `OnEvict` fire once per evicted resource. Validation failures invoke `OnValidationFailed` (not `OnEvict`), and pool shutdown invokes `OnDispose`/`OnDisposeAsync` (not `OnEvict`).
+
 ---
 
 ## Lifecycle Hooks

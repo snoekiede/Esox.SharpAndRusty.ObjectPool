@@ -231,7 +231,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
     }
 
-    internal override void RetireObject(T obj, ObjectRetirementReason reason)
+    internal override void RetireObject(T obj, ObjectRetirementReason reason, EvictionReason? evictionReason = null)
     {
         var shouldDispose = reason != ObjectRetirementReason.Eviction ||
                             (Configuration.EvictionConfiguration?.DisposeEvictedObjects ?? true);
@@ -244,6 +244,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 shouldDispose: shouldDispose,
                 lifecycleHooks: _lifecycleHookManager,
                 evictionManager: _evictionManager,
+                evictionReason: evictionReason,
                 logger: Logger);
         }
         finally
@@ -252,7 +253,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
     }
 
-    internal override async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
+    internal override async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason, EvictionReason? evictionReason = null)
     {
         var shouldDispose = reason != ObjectRetirementReason.Eviction ||
                             (Configuration.EvictionConfiguration?.DisposeEvictedObjects ?? true);
@@ -266,6 +267,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 useAsyncDisposal: Configuration.UseAsyncDisposal,
                 lifecycleHooks: _lifecycleHookManager,
                 evictionManager: _evictionManager,
+                evictionReason: evictionReason,
                 logger: Logger).ConfigureAwait(false);
         }
         finally
@@ -359,7 +361,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                                 evictionManager.CommitEviction(popped, finalEval);
                                 ReleaseAvailableSlot();
                                 hasCurrentItem = false;
-                                RetireObject(popped, ObjectRetirementReason.Eviction);
+                                RetireObject(popped, ObjectRetirementReason.Eviction, finalEval.ResolveEvictionReason());
                                 evictedCount++;
                                 if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
                                 {
@@ -378,7 +380,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                     if (hasCurrentItem && currentItem is not null)
                     {
                         ReleaseAvailableSlot();
-                        RetireObject(currentItem, ObjectRetirementReason.Eviction);
+                        RetireObject(currentItem, ObjectRetirementReason.Eviction, EvictionReason.CustomPredicateFailed);
                     }
 
                     if (retainedCount > 0 && retainedBuffer is not null)
@@ -561,7 +563,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                     evictionEvaluation.Decision != EvictionManager<T>.EvictionDecision.Keep)
                 {
                     _evictionManager.CommitEviction(result, evictionEvaluation);
-                    RetireObject(result, ObjectRetirementReason.Eviction);
+                    RetireObject(result, ObjectRetirementReason.Eviction, evictionEvaluation.ResolveEvictionReason());
 
                     if (evictionEvaluation.Decision == EvictionManager<T>.EvictionDecision.PredicateFailed)
                     {

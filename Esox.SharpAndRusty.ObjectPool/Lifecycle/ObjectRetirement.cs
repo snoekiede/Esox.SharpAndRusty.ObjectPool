@@ -27,7 +27,7 @@ internal static class ObjectRetirement
         bool shouldDispose = true,
         LifecycleHookManager<T>? lifecycleHooks = null,
         EvictionManager<T>? evictionManager = null,
-        EvictionReason evictionReason = EvictionReason.TimeToLive,
+        EvictionReason? evictionReason = null,
         ILogger? logger = null) where T : notnull
     {
         evictionManager?.UntrackObject(obj);
@@ -69,7 +69,7 @@ internal static class ObjectRetirement
         bool useAsyncDisposal = true,
         LifecycleHookManager<T>? lifecycleHooks = null,
         EvictionManager<T>? evictionManager = null,
-        EvictionReason evictionReason = EvictionReason.TimeToLive,
+        EvictionReason? evictionReason = null,
         ILogger? logger = null) where T : notnull
     {
         evictionManager?.UntrackObject(obj);
@@ -108,7 +108,7 @@ internal static class ObjectRetirement
         T obj,
         ObjectRetirementReason reason,
         LifecycleHookManager<T>? lifecycleHooks,
-        EvictionReason evictionReason,
+        EvictionReason? evictionReason,
         ILogger? logger) where T : notnull
     {
         if (lifecycleHooks is null)
@@ -124,7 +124,7 @@ internal static class ObjectRetirement
                     lifecycleHooks.ExecuteOnValidationFailed(obj);
                     break;
                 case ObjectRetirementReason.Eviction:
-                    lifecycleHooks.ExecuteOnEvict(obj, evictionReason);
+                    lifecycleHooks.ExecuteOnEvict(obj, evictionReason ?? EvictionReason.Manual);
                     break;
             }
         }

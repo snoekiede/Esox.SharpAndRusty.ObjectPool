@@ -102,6 +102,42 @@ public class EvictionManager<T> : IDisposable where T : notnull
         public int ObservedAccessCount { get; init; }
         public DateTime? ObservedLastReturnedAt { get; init; }
         public Exception? Exception { get; init; }
+
+        /// <summary>
+        /// Resolves the deterministic <see cref="Lifecycle.EvictionReason"/> for this evaluation
+        /// without re-evaluating any user predicate.
+        /// <para>
+        /// Precedence when multiple conditions hold simultaneously:
+        /// <see cref="Lifecycle.EvictionReason.CustomPredicateFailed"/> &gt;
+        /// <see cref="Lifecycle.EvictionReason.TimeToLive"/> &gt;
+        /// <see cref="Lifecycle.EvictionReason.IdleTimeout"/> &gt;
+        /// <see cref="Lifecycle.EvictionReason.CustomPredicate"/>.
+        /// </para>
+        /// </summary>
+        public Lifecycle.EvictionReason ResolveEvictionReason()
+        {
+            if (Decision == EvictionDecision.PredicateFailed)
+            {
+                return Lifecycle.EvictionReason.CustomPredicateFailed;
+            }
+
+            if (TtlExpired)
+            {
+                return Lifecycle.EvictionReason.TimeToLive;
+            }
+
+            if (IdleExpired)
+            {
+                return Lifecycle.EvictionReason.IdleTimeout;
+            }
+
+            if (CustomEviction)
+            {
+                return Lifecycle.EvictionReason.CustomPredicate;
+            }
+
+            return Lifecycle.EvictionReason.Manual;
+        }
     }
 
     /// <summary>

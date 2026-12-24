@@ -1334,11 +1334,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <summary>
     /// Synchronously retires an object via the centralized retirement pipeline and releases its reference ownership.
     /// </summary>
-    internal virtual void RetireObject(T obj, ObjectRetirementReason reason)
+    internal virtual void RetireObject(T obj, ObjectRetirementReason reason, EvictionReason? evictionReason = null)
     {
         try
         {
-            ObjectRetirement.Retire(obj, reason, logger: Logger);
+            ObjectRetirement.Retire(obj, reason, evictionReason: evictionReason, logger: Logger);
         }
         finally
         {
@@ -1349,7 +1349,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <summary>
     /// Asynchronously retires an object via the centralized retirement pipeline and releases its reference ownership.
     /// </summary>
-    internal virtual async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason)
+    internal virtual async ValueTask RetireObjectAsync(T obj, ObjectRetirementReason reason, EvictionReason? evictionReason = null)
     {
         try
         {
@@ -1357,6 +1357,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 obj,
                 reason,
                 useAsyncDisposal: Configuration.UseAsyncDisposal,
+                evictionReason: evictionReason,
                 logger: Logger).ConfigureAwait(false);
         }
         finally

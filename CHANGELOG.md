@@ -30,7 +30,7 @@ See [MIGRATION_2_0.md](MIGRATION_2_0.md) for upgrade guidance and breaking chang
 
 ### Fixed
 - **`DynamicObjectPool<T>.ReturnObject` / `ReturnObjectAsync`:** Changed from method hiding (`new`) to `virtual` / `override` so `using`, `await using`, and `IObjectPool<T>` dispatch invoke dynamic lifecycle hooks, validation, and eviction tracking.
-- **Eviction ownership transfer:** `EvictionManager<T>.RunEviction` now claims objects atomically via `TryClaimAvailableObject` before disposing, preventing disposal of objects still in the pool or concurrently acquired.
+- **Eviction ownership transfer & accurate `EvictionReason` propagation:** `EvictionManager<T>` claims objects atomically before disposing, adds `EvictionReason.CustomPredicateFailed`, and propagates the final confirmed `EvictionReason` (`CustomPredicateFailed > TimeToLive > IdleTimeout > CustomPredicate`) to `OnEvict` callbacks across acquisition-time, background, and manual eviction scans.
 - **Disposal on validation failure:** Invalid objects are now retired and disposed instead of being silently dropped.
 - **Stale lease return:** Explicit return followed by disposal after reacquisition can no longer return or affect another consumer's active lease.
 

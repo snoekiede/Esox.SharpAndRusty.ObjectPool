@@ -92,7 +92,12 @@ public enum EvictionReason
     /// <summary>
     /// Manual eviction
     /// </summary>
-    Manual
+    Manual,
+
+    /// <summary>
+    /// Custom eviction predicate threw an exception and the resource was conservatively retired
+    /// </summary>
+    CustomPredicateFailed
 }
 /// <summary>
 /// Context information for lifecycle events
