@@ -137,17 +137,19 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly ManualResetEventSlim _shutdownSyncCompletedEvent = new(false);
 
     /// <summary>
-    /// Managed thread ID of the synchronous shutdown initiator, used alongside <see cref="_inShutdownExecution"/>
+    /// Managed thread ID of the synchronous shutdown initiator, used alongside <see cref="_currentShutdownOperationId"/>
     /// to avoid re-entrant self-deadlock.
     /// </summary>
     private int _shutdownThreadId = -1;
 
     /// <summary>
-    /// Per-pool-instance logical execution flag set while this pool's shutdown sequence is executing.
-    /// Flows across <c>await</c> continuations so reentrant <see cref="Dispose()"/> or <see cref="DisposeAsync()"/>
-    /// calls from resource disposal or lifecycle callbacks never self-deadlock, without affecting unrelated callers.
+    /// Per-pool-instance logical operation identity set while this pool's shutdown sequence is executing.
+    /// Matched against <see cref="_activeShutdownOperationId"/> so stale inherited <see cref="AsyncLocal{T}"/>
+    /// values in detached child tasks cannot be misclassified as active reentrancy after shutdown completes.
     /// </summary>
-    private readonly AsyncLocal<bool> _inShutdownExecution = new();
+    private readonly AsyncLocal<long> _currentShutdownOperationId = new();
+    private long _nextShutdownOperationId;
+    private long _activeShutdownOperationId;
 
     /// <summary>
     /// Gets the current internal lifecycle state of the pool.
@@ -1221,26 +1223,23 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Returns <c>true</c> when the current logical execution context is already inside this pool's
-    /// shutdown or an active derived-pool callback (such as eviction) that must not block waiting
-    /// for shutdown completion.
+    /// Returns <c>true</c> when the current logical execution context belongs to an active
+    /// shutdown or derived-pool callback (such as an active eviction pass) that must not block
+    /// waiting for shutdown completion. Stale inherited contexts from completed operations return <c>false</c>.
     /// </summary>
-    protected virtual bool IsInShutdownReentryContext() => _inShutdownExecution.Value;
-
-    /// <summary>
-    /// Returns <c>true</c> when the current logical execution context should defer draining and
-    /// final shutdown completion until an enclosing operation (such as an active eviction pass) exits.
-    /// </summary>
-    protected virtual bool ShouldDeferShutdownCompletion() => false;
-
-    /// <summary>
-    /// Invoked when shutdown is initiated from a context where <see cref="ShouldDeferShutdownCompletion"/>
-    /// returned <c>true</c>. Performs immediate non-blocking shutdown preparation (such as cancelling
-    /// warm-up and stopping timers) and marks deferred completion pending.
-    /// </summary>
-    protected virtual void OnDeferShutdown()
+    protected virtual bool IsInShutdownReentryContext()
     {
+        var callerOpId = _currentShutdownOperationId.Value;
+        return callerOpId != 0 && Volatile.Read(ref _activeShutdownOperationId) == callerOpId;
     }
+
+    /// <summary>
+    /// Atomically determines whether shutdown was initiated from an active enclosing operation
+    /// (such as an active eviction pass) and, if so, registers deferred shutdown completion
+    /// before that operation can exit. Returns <c>false</c> for external callers and for stale
+    /// inherited contexts whose originating operation has already completed.
+    /// </summary>
+    protected virtual bool TryDeferShutdown() => false;
 
     /// <summary>
     /// Completes a previously deferred shutdown after the enclosing operation has safely exited.
@@ -1249,8 +1248,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// </summary>
     protected void CompleteDeferredShutdown()
     {
-        var previousShutdownContext = _inShutdownExecution.Value;
-        _inShutdownExecution.Value = true;
+        var previousOpId = _currentShutdownOperationId.Value;
+        var opId = Interlocked.Increment(ref _nextShutdownOperationId);
+        Volatile.Write(ref _activeShutdownOperationId, opId);
+        _currentShutdownOperationId.Value = opId;
         try
         {
             DrainAvailableObjects();
@@ -1258,8 +1259,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
         finally
         {
+            Volatile.Write(ref _activeShutdownOperationId, 0);
             CompleteShutdown();
-            _inShutdownExecution.Value = previousShutdownContext;
+            _currentShutdownOperationId.Value = previousOpId;
             GC.SuppressFinalize(this);
         }
     }
@@ -1298,19 +1300,20 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return;
         }
 
-        if (ShouldDeferShutdownCompletion())
+        if (TryDeferShutdown())
         {
-            Logger?.LogInformation("Deferring asynchronous ObjectPool shutdown initiated from reentrant callback (Active: {Active}, Available: {Available})",
+            Logger?.LogInformation("Deferring asynchronous ObjectPool shutdown initiated from active reentrant callback (Active: {Active}, Available: {Available})",
                 ActiveLeaseCount, AvailableObjectCount);
 
             // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
             _availabilityWaiters.Dispose();
-            OnDeferShutdown();
             return;
         }
 
-        var previousShutdownContext = _inShutdownExecution.Value;
-        _inShutdownExecution.Value = true;
+        var previousOpId = _currentShutdownOperationId.Value;
+        var opId = Interlocked.Increment(ref _nextShutdownOperationId);
+        Volatile.Write(ref _activeShutdownOperationId, opId);
+        _currentShutdownOperationId.Value = opId;
         try
         {
             Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
@@ -1325,8 +1328,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
         finally
         {
+            Volatile.Write(ref _activeShutdownOperationId, 0);
             CompleteShutdown();
-            _inShutdownExecution.Value = previousShutdownContext;
+            _currentShutdownOperationId.Value = previousOpId;
             GC.SuppressFinalize(this);
         }
     }
@@ -1429,19 +1433,20 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return;
         }
 
-        if (ShouldDeferShutdownCompletion())
+        if (TryDeferShutdown())
         {
-            Logger?.LogInformation("Deferring synchronous ObjectPool shutdown initiated from reentrant callback (Active: {Active}, Available: {Available})",
+            Logger?.LogInformation("Deferring synchronous ObjectPool shutdown initiated from active reentrant callback (Active: {Active}, Available: {Available})",
                 ActiveLeaseCount, AvailableObjectCount);
 
             // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
             _availabilityWaiters.Dispose();
-            OnDeferShutdown();
             return;
         }
 
-        var previousShutdownContext = _inShutdownExecution.Value;
-        _inShutdownExecution.Value = true;
+        var previousOpId = _currentShutdownOperationId.Value;
+        var opId = Interlocked.Increment(ref _nextShutdownOperationId);
+        Volatile.Write(ref _activeShutdownOperationId, opId);
+        _currentShutdownOperationId.Value = opId;
         try
         {
             Logger?.LogInformation("Disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
@@ -1456,8 +1461,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         }
         finally
         {
+            Volatile.Write(ref _activeShutdownOperationId, 0);
             CompleteShutdown();
-            _inShutdownExecution.Value = previousShutdownContext;
+            _currentShutdownOperationId.Value = previousOpId;
         }
     }
 

@@ -65,16 +65,18 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     private TaskCompletionSource<bool>? _evictionIdleTcs;
 
     /// <summary>
-    /// Per-pool-instance logical execution flag set while <see cref="PerformEvictionCheck"/> is running.
-    /// Enables deadlock-free deferred shutdown when a custom eviction predicate, lifecycle hook, or
-    /// resource disposal callback invokes <see cref="ObjectPool{T}.Dispose()"/> or
-    /// <see cref="ObjectPool{T}.DisposeAsync()"/> on this pool.
+    /// Per-pool-instance logical operation identity set while <see cref="PerformEvictionCheck"/> is running.
+    /// Matched against <see cref="_activeEvictionOperationId"/> under <see cref="_evictionStateLock"/> so
+    /// child tasks inheriting the <see cref="AsyncLocal{T}"/> after the originating eviction pass has exited
+    /// are treated as ordinary external shutdown requests rather than deferring indefinitely.
     /// </summary>
-    private readonly AsyncLocal<bool> _inEvictionExecution = new();
+    private readonly AsyncLocal<long> _currentEvictionOperationId = new();
+    private long _nextEvictionOperationId;
+    private long _activeEvictionOperationId;
 
     /// <summary>
-    /// Set to <c>1</c> when shutdown was initiated reentrantly from within <see cref="PerformEvictionCheck"/>
-    /// and must be finalized once the eviction pass exits.
+    /// Guarded by <see cref="_evictionStateLock"/>; set to <c>1</c> only while the matching
+    /// active eviction pass is guaranteed to execute <see cref="ObjectPool{T}.CompleteDeferredShutdown"/> on exit.
     /// </summary>
     private int _deferredShutdownPending;
 
@@ -283,6 +285,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             return;
         }
 
+        long evictionOpId;
         lock (_evictionStateLock)
         {
             if (IsShuttingDownOrDisposed || _evictionInFlight != 0)
@@ -291,10 +294,12 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             }
 
             _evictionInFlight = 1;
+            evictionOpId = ++_nextEvictionOperationId;
+            _activeEvictionOperationId = evictionOpId;
         }
 
-        var previousEvictionContext = _inEvictionExecution.Value;
-        _inEvictionExecution.Value = true;
+        var previousEvictionOpId = _currentEvictionOperationId.Value;
+        _currentEvictionOperationId.Value = evictionOpId;
         try
         {
             var evictionManager = _evictionManager;
@@ -436,24 +441,28 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         {
             ManualResetEventSlim? idleEvent;
             TaskCompletionSource<bool>? idleTcs;
+            bool shouldCompleteDeferredShutdown;
             lock (_evictionStateLock)
             {
                 _evictionInFlight = 0;
+                _activeEvictionOperationId = 0;
                 idleEvent = _evictionIdleEvent;
                 _evictionIdleEvent = null;
                 idleTcs = _evictionIdleTcs;
                 _evictionIdleTcs = null;
+                shouldCompleteDeferredShutdown = _deferredShutdownPending != 0;
+                _deferredShutdownPending = 0;
             }
 
-            _inEvictionExecution.Value = previousEvictionContext;
+            _currentEvictionOperationId.Value = previousEvictionOpId;
 
             idleEvent?.Set();
             idleTcs?.TrySetResult(true);
 
-            // If shutdown was initiated reentrantly from within this eviction pass,
+            // If shutdown was atomically deferred by this active eviction pass,
             // finalize draining, dispose eviction/circuit-breaker infrastructure, and
             // signal completion to any waiting external Dispose()/DisposeAsync() callers.
-            if (Interlocked.Exchange(ref _deferredShutdownPending, 0) != 0)
+            if (shouldCompleteDeferredShutdown)
             {
                 CompleteDeferredShutdown();
             }
@@ -1478,21 +1487,53 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     }
 
     /// <inheritdoc />
-    protected override bool IsInShutdownReentryContext() =>
-        base.IsInShutdownReentryContext() || _inEvictionExecution.Value;
-
-    /// <inheritdoc />
-    protected override bool ShouldDeferShutdownCompletion() => _inEvictionExecution.Value;
-
-    /// <inheritdoc />
-    protected override void OnDeferShutdown()
+    protected override bool IsInShutdownReentryContext()
     {
+        if (base.IsInShutdownReentryContext())
+        {
+            return true;
+        }
+
+        var callerOpId = _currentEvictionOperationId.Value;
+        if (callerOpId == 0)
+        {
+            return false;
+        }
+
+        lock (_evictionStateLock)
+        {
+            return _evictionInFlight != 0 && _activeEvictionOperationId == callerOpId;
+        }
+    }
+
+    /// <inheritdoc />
+    protected override bool TryDeferShutdown()
+    {
+        var callerOpId = _currentEvictionOperationId.Value;
+        if (callerOpId == 0)
+        {
+            return false;
+        }
+
+        lock (_evictionStateLock)
+        {
+            // Only defer if the EXACT originating eviction pass is still active.
+            // A detached child task inheriting a stale AsyncLocal ID from a completed pass
+            // is treated as an ordinary external shutdown request.
+            if (_evictionInFlight == 0 || _activeEvictionOperationId != callerOpId)
+            {
+                return false;
+            }
+
+            _deferredShutdownPending = 1;
+        }
+
         CancelAndTryDisposeShutdownCts();
         // Disable and synchronously dispose the timer without awaiting callback completion
-        // (we are currently executing inside a callback of this eviction pass).
+        // (we are currently executing inside a callback of this active eviction pass).
         _evictionCheckTimer?.Change(Timeout.Infinite, Timeout.Infinite);
         _evictionCheckTimer?.Dispose();
-        Volatile.Write(ref _deferredShutdownPending, 1);
+        return true;
     }
 
     /// <inheritdoc />

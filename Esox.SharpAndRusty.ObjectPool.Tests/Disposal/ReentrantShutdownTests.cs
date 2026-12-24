@@ -393,6 +393,128 @@ public class ReentrantShutdownTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
+    [Fact(Timeout = 10_000)]
+    public async Task DetachedChildTask_InheritingAsyncLocalAfterEvictionCompletes_ReachesDisposedWithoutStalling()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var r1 = tracker.Create();
+        var r2 = tracker.Create();
+        var evictionCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? childDisposeTask = null;
+        DynamicObjectPool<InstrumentedPooledResource>? pool = null;
+        var spawned = 0;
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (_, _) =>
+                {
+                    if (Interlocked.Exchange(ref spawned, 1) == 0)
+                    {
+                        // Child task inherits the eviction AsyncLocal<long> ExecutionContext,
+                        // but deliberately waits until the originating eviction pass has exited.
+                        childDisposeTask = Task.Run(async () =>
+                        {
+                            await evictionCompleted.Task.ConfigureAwait(false);
+                            await pool!.DisposeAsync().ConfigureAwait(false);
+                        });
+                    }
+                    return false;
+                }
+            }
+        };
+
+        pool = new DynamicObjectPool<InstrumentedPooledResource>(tracker.Create, [r1, r2], config);
+
+        // Run and complete eviction pass #1 completely before releasing the child task.
+        pool.TriggerEviction();
+        Assert.NotNull(childDisposeTask);
+        Assert.Equal("Running", GetLifecycleStateName(pool));
+
+        evictionCompleted.SetResult();
+        await childDisposeTask.WaitAsync(PoolTestSync.DefaultTimeout);
+
+        // Pool must reach Disposed (never permanently stuck in Disposing).
+        Assert.Equal("Disposed", GetLifecycleStateName(pool));
+        Assert.Equal(0, pool.AvailableObjectCount);
+
+        // Subsequent external DisposeAsync must complete immediately without hanging.
+        await pool.DisposeAsync().AsTask().WaitAsync(PoolTestSync.DefaultTimeout);
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task DetachedChildTask_FromPass1_CallingDisposeDuringPass2_TreatedAsExternalShutdown()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var r1 = tracker.Create();
+        var r2 = tracker.Create();
+        var pass2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var allowPass2Exit = new ManualResetEventSlim(false);
+        Task? staleChildDisposeTask = null;
+        DynamicObjectPool<InstrumentedPooledResource>? pool = null;
+        var passNumber = 0;
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (_, _) =>
+                {
+                    var currentPass = Volatile.Read(ref passNumber);
+                    if (currentPass == 1 && staleChildDisposeTask is null)
+                    {
+                        staleChildDisposeTask = Task.Run(async () =>
+                        {
+                            await pass2Entered.Task.ConfigureAwait(false);
+                            await pool!.DisposeAsync().ConfigureAwait(false);
+                        });
+                    }
+                    else if (currentPass == 2)
+                    {
+                        pass2Entered.TrySetResult();
+                        allowPass2Exit.Wait(PoolTestSync.DefaultTimeout);
+                    }
+                    return false;
+                }
+            }
+        };
+
+        pool = new DynamicObjectPool<InstrumentedPooledResource>(tracker.Create, [r1, r2], config);
+
+        // Pass 1 spawns child task inheriting opId = 1, then exits.
+        Volatile.Write(ref passNumber, 1);
+        pool.TriggerEviction();
+        Assert.NotNull(staleChildDisposeTask);
+
+        // Pass 2 runs with opId = 2; stale child task (opId = 1) calls DisposeAsync while Pass 2 is active.
+        Volatile.Write(ref passNumber, 2);
+        var pass2Task = Task.Factory.StartNew(() => pool.TriggerEviction(), TaskCreationOptions.LongRunning);
+        try
+        {
+            await pass2Entered.Task.WaitAsync(PoolTestSync.DefaultTimeout);
+            // Allow child task to enter DisposeAsync and observe opId mismatch (1 != 2) -> external shutdown waits on Pass 2.
+            await Task.Delay(25);
+        }
+        finally
+        {
+            allowPass2Exit.Set();
+        }
+
+        await Task.WhenAll(pass2Task, staleChildDisposeTask).WaitAsync(PoolTestSync.DefaultTimeout);
+
+        Assert.Equal("Disposed", GetLifecycleStateName(pool));
+        Assert.Equal(0, pool.AvailableObjectCount);
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
     private static string GetLifecycleStateName<T>(ObjectPool<T> pool) where T : notnull
     {
         var prop = typeof(ObjectPool<T>).GetProperty("LifecycleState", BindingFlags.Instance | BindingFlags.NonPublic)!;
