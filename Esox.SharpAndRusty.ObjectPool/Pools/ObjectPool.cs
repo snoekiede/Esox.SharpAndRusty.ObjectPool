@@ -1084,8 +1084,9 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <para>
     /// <b>Outstanding lease semantics:</b> Objects that are actively leased when shutdown begins are
     /// <b>not</b> disposed while in use. Instead, their leases remain valid for return and each
-    /// outstanding object is retired asynchronously (or synchronously if returned via <see cref="ReturnObject"/>
-    /// or <see cref="PoolModel{T}.Dispose"/>) when the lease is returned, without being reintroduced into the pool.
+    /// outstanding object is retired asynchronously (via <see cref="ReturnObjectAsync"/> or
+    /// <see cref="PoolModel{T}.DisposeAsync"/>) or synchronously (via <see cref="ReturnObject"/> or
+    /// <see cref="PoolModel{T}.Dispose"/>) when the lease is returned, without being reintroduced into the pool.
     /// If a lease is abandoned without ever being disposed or returned, <see cref="PoolModel{T}"/>'s finalizer
     /// acts as a safety net to retire the underlying resource upon garbage collection.
     /// </para>
@@ -1174,7 +1175,8 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <b>Outstanding lease semantics:</b> Objects that are actively leased when shutdown begins are
     /// <b>not</b> disposed while in use. Instead, their leases remain valid for return and each
     /// outstanding object is retired when returned via <see cref="ReturnObject"/>,
-    /// <see cref="ReturnObjectAsync"/>, or <see cref="PoolModel{T}.Dispose"/>, without being reintroduced into the pool.
+    /// <see cref="ReturnObjectAsync"/>, <see cref="PoolModel{T}.Dispose"/>, or
+    /// <see cref="PoolModel{T}.DisposeAsync"/>, without being reintroduced into the pool.
     /// </para>
     /// <para>
     /// Concurrent calls to <see cref="Dispose()"/> and <see cref="DisposeAsync()"/> are idempotent:

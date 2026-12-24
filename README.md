@@ -361,20 +361,29 @@ services.AddObjectPool<MyResource>(builder => builder
 
 ## Async Operations
 
-```csharp
-// Async get with timeout
-var result = await pool.GetObjectAsync(timeout: TimeSpan.FromSeconds(2), cancellationToken);
+`PoolModel<T>` implements both `IDisposable` and `IAsyncDisposable`, enabling idiomatic `await using` lease scoping in asynchronous code:
 
-result.Match(
-    model => { /* use model */ },
-    err   => logger.LogWarning("Timed out: {Msg}", err.Message));
+```csharp
+// Async get with idiomatic `await using` lease disposal
+var result = await pool.GetObjectAsync(timeout: TimeSpan.FromSeconds(2), cancellationToken);
+if (result.IsSuccess)
+{
+    await using var lease = result.Unwrap();
+    var resource = lease.Unwrap();
+    await resource.DoWorkAsync(cancellationToken);
+} // DisposeAsync() delegates to pool.ReturnObjectAsync(lease)
 
 // Queryable async get
-var result = await queryablePool.GetObjectAsync(
+var queryResult = await queryablePool.GetObjectAsync(
     car => car.Make == "Ford",
     timeout: TimeSpan.FromSeconds(5));
+if (queryResult.IsSuccess)
+{
+    await using var lease = queryResult.Unwrap();
+    await lease.Unwrap().DriveAsync(cancellationToken);
+}
 
-// Async validation on return
+// Async validation and async disposal on return
 services.AddObjectPool<DbConnection>(builder => builder
     .WithAsyncValidation(async conn =>
     {
@@ -382,9 +391,26 @@ services.AddObjectPool<DbConnection>(builder => builder
     })
     .WithAsyncDisposal());
 
-// Async return
-await pool.ReturnObjectAsync(model);
+// Explicit async return when you want to inspect the Result
+var returnResult = await pool.ReturnObjectAsync(lease);
+if (returnResult.IsFailure && returnResult.TryGetError(out var error))
+{
+    logger.LogWarning("Return failed ({Kind}): {Msg}", error.GetPoolErrorKind(), error.Message);
+}
 ```
+
+### Choosing `using`, `await using`, `ReturnObject()`, or `ReturnObjectAsync()`
+
+All four return paths share the same atomic lease ownership guard, so a lease is returned or retired at most once and `Unwrap()` throws `ObjectDisposedException` once ownership is relinquished.
+
+| Pattern | When to use |
+|---|---|
+| `await using var lease = ...` | **Preferred in async code.** Invokes `ReturnObjectAsync()`, supporting asynchronous validation (with synchronous fallback), async lifecycle hooks, eviction metadata updates, and true async retirement of `IAsyncDisposable` resources without sync-over-async. |
+| `using var lease = ...` | **Preferred in synchronous code** where async validation and async-only disposal are not needed. Invokes `ReturnObject()`. |
+| `pool.ReturnObjectAsync(lease)` | Use in async code when you need to inspect the `ExtendedResult<Unit, Error>` (e.g., to observe `PoolErrorKind.ValidationFailed`, `PoolErrorKind.CapacityReached`, or `PoolErrorKind.Disposed`). |
+| `pool.ReturnObject(lease)` | Use in synchronous code when you need to inspect the `ExtendedResult<Unit, Error>`. |
+
+> **Disposal error semantics:** Unsuccessful return results during `Dispose()` or `DisposeAsync()` (such as validation failure, `MaxPoolSize` overflow, or pool shutdown) do **not** throw from disposal. Instead, the pool retires the resource (asynchronously in `DisposeAsync()`), releases active capacity, and discards the `ExtendedResult<Unit, Error>`.
 
 ---
 
