@@ -890,6 +890,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// acquiring a resource or registering a waiter. If cancellation or timeout occurs after receiving a
     /// unicast notification and before acquisition, the notification is forwarded to the next matching waiter.
     /// </para>
+    /// <para>
+    /// <b>Timeout boundary:</b> The monotonic acquisition deadline is initialized after the first unsuccessful
+    /// acquisition attempt and governs asynchronous waiting across retries. It cannot forcibly interrupt
+    /// synchronous user-provided factories, eviction predicates, or lifecycle hooks that are already executing.
+    /// </para>
     /// </summary>
     /// <param name="timeout">Maximum time to wait for an object (defaults to <see cref="PoolConfiguration{T}.DefaultTimeout"/>).</param>
     /// <param name="cancellationToken">Cancellation token.</param>

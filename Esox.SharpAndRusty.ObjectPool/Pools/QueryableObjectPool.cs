@@ -135,6 +135,11 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     /// notification (such as <see cref="WaiterInterest.CapacityAvailable"/>), the notification is forwarded
     /// to the next matching waiter; broadcast notifications (<see cref="AsyncWaiterQueue.SignalAll"/>) are not re-forwarded.
     /// </para>
+    /// <para>
+    /// <b>Timeout boundary:</b> The monotonic acquisition deadline is initialized after the first unsuccessful
+    /// acquisition attempt and governs asynchronous waiting across retries. It cannot forcibly interrupt
+    /// synchronous user-provided query predicates that are already executing.
+    /// </para>
     /// </summary>
     /// <param name="query">The query predicate.</param>
     /// <param name="timeout">Maximum time to wait for an object (defaults to <see cref="PoolConfiguration{T}.DefaultTimeout"/>).</param>

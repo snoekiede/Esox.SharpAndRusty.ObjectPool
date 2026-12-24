@@ -6,7 +6,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [2.0.0] — Unreleased
+## [2.0.0] — 2026-12-24
 
 See [MIGRATION_2_0.md](MIGRATION_2_0.md) for upgrade guidance and breaking changes.
 

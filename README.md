@@ -176,7 +176,7 @@ All pool operations return `ExtendedResult<T, Error>` from `Esox.SharpAndRusty`.
 | `WarmupInProgress` | Another `WarmUpAsync` / `WarmUpToPercentageAsync` call is already running. | N/A (warm-up path) |
 | `EvictionFailure` | Custom eviction predicate threw an exception; the affected resource was conservatively retired without tripping the factory circuit breaker. | **No** (returned immediately) |
 
-Only **cancellation** throws an exception (`OperationCanceledException`), following standard .NET cooperative cancellation semantics.
+Expected pool operation failures are represented through `ExtendedResult<T, Error>`. Explicit cancellation follows standard .NET cancellation semantics (`OperationCanceledException`). Exceptions originating from caller-provided query predicates may propagate to the caller.
 
 ### Example: Matching on `PoolErrorKind`
 
@@ -264,6 +264,10 @@ if (leaseResult.IsSuccess)
     }
 }
 ```
+
+### Timeout Semantics
+
+In `GetObjectAsync(...)`, the monotonic acquisition deadline is initialized **after the first unsuccessful acquisition attempt** and applies as a single overall budget across all subsequent asynchronous waits and retries. The timeout governs asynchronous waiting and cannot forcibly interrupt synchronous user-provided factories, eviction predicates, or query predicates that are already executing.
 
 ### Choosing `using`, `await using`, `ReturnObject()`, or `ReturnObjectAsync()`
 
