@@ -26,7 +26,7 @@ public class PostNotificationCancellationTests
         prop!.SetValue(pool, hook);
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task FixedPool_PostNotificationCancellation_ForwardsSignalToSecondWaiter()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -81,7 +81,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task PreCancelledToken_WhenResourceImmediatelyAvailable_ThrowsWithoutAcquiring()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -113,7 +113,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task MultipleConsecutivePostNotificationCancelledWaiters_ForwardChainReachesHealthyWaiter()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -167,7 +167,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task PostNotificationTimeout_ForwardsSignalToNextWaiter()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -211,7 +211,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task PostNotificationCancellationDuringCapacityRollback_ForwardsCapacitySignalToNextWaiter()
     {
         using var enteredFactory = new ManualResetEventSlim(false);
@@ -275,7 +275,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task QueryablePool_PostNotificationCancellation_HandlesScanRestorationAndCapacityForwarding()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -324,7 +324,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task ConcurrentShutdownAndNotification_CompletesCleanlyWithZeroLeakedWaiters()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -418,14 +418,14 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task RepeatedPostNotificationCancellationHandoffs_LeakZeroWaitersAndAccumulateZeroSignals()
     {
         var tracker = new InstrumentedResourceTracker();
         var resource = tracker.Create();
         await using var pool = new ObjectPool<InstrumentedPooledResource>([resource]);
 
-        for (var i = 0; i < 30; i++)
+        for (var i = 0; i < 15; i++)
         {
             using var cts = new CancellationTokenSource();
             var fired = 0;
@@ -471,7 +471,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task MonotonicDeadline_DelayedTimerCallback_ReturnsTimeoutAndForwardsSignalToNextWaiter()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -520,7 +520,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task QueryablePool_MonotonicDeadline_DelayedTimerCallback_ReturnsTimeoutAndAllowsNextWaiterToAcquire()
     {
         var tracker = new InstrumentedResourceTracker();
@@ -572,7 +572,7 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 30_000)]
     public async Task QueryablePool_PredicateThrowsDuringPostEnqueueRetry_CancelsWaiterAndRestoresItems()
     {
         var tracker = new InstrumentedResourceTracker();

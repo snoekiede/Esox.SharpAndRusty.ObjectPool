@@ -506,7 +506,7 @@ public class EvictionTests
         var observedDisposed = 0;
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
 
-        var consumerTasks = Enumerable.Range(0, 6).Select(_ => Task.Run(() =>
+        var consumerTasks = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
         {
             while (!cts.IsCancellationRequested)
             {
@@ -518,17 +518,17 @@ public class EvictionTests
                     {
                         Interlocked.Increment(ref observedDisposed);
                     }
-                    Thread.SpinWait(50);
+                    await Task.Yield();
                 }
             }
         })).ToArray();
 
-        var evictionTask = Task.Run(() =>
+        var evictionTask = Task.Run(async () =>
         {
             while (!cts.IsCancellationRequested)
             {
                 pool.TriggerEviction();
-                Thread.Sleep(5);
+                await Task.Delay(5);
             }
         });
 

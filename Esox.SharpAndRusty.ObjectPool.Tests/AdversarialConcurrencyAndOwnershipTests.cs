@@ -61,20 +61,25 @@ public class AdversarialConcurrencyAndOwnershipTests
             var activeNow = 0;
             var peakActive = 0;
             var succeeded = 0;
+            const int workerCount = 16;
+            const int acquisitionsPerWorker = (totalAcquisitions + workerCount - 1) / workerCount;
             var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var tasks = Enumerable.Range(0, totalAcquisitions).Select(_ => Task.Run(async () =>
+            var tasks = Enumerable.Range(0, workerCount).Select(_ => Task.Run(async () =>
             {
                 await gate.Task.ConfigureAwait(false);
-                var result = pool.GetObject();
-                if (result.IsSuccess)
+                for (var i = 0; i < acquisitionsPerWorker; i++)
                 {
-                    using var lease = result.Unwrap();
-                    var current = Interlocked.Increment(ref activeNow);
-                    UpdateMax(ref peakActive, current);
-                    Interlocked.Increment(ref succeeded);
-                    Thread.SpinWait(100);
-                    Interlocked.Decrement(ref activeNow);
+                    var result = pool.GetObject();
+                    if (result.IsSuccess)
+                    {
+                        using var lease = result.Unwrap();
+                        var current = Interlocked.Increment(ref activeNow);
+                        UpdateMax(ref peakActive, current);
+                        Interlocked.Increment(ref succeeded);
+                        Thread.Yield();
+                        Interlocked.Decrement(ref activeNow);
+                    }
                 }
             })).ToArray();
 
@@ -197,7 +202,7 @@ public class AdversarialConcurrencyAndOwnershipTests
         var disposedObserved = 0;
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
 
-        var consumers = Enumerable.Range(0, 6).Select(_ => Task.Run(() =>
+        var consumers = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
         {
             while (!cts.IsCancellationRequested)
             {
@@ -209,7 +214,7 @@ public class AdversarialConcurrencyAndOwnershipTests
                     {
                         Interlocked.Increment(ref disposedObserved);
                     }
-                    Thread.SpinWait(50);
+                    await Task.Yield();
                 }
             }
         })).ToArray();
@@ -318,7 +323,7 @@ public class AdversarialConcurrencyAndOwnershipTests
                     if (res.IsSuccess)
                     {
                         using var lease = res.Unwrap();
-                        Thread.SpinWait(20);
+                        Thread.Yield();
                     }
                 }
                 catch (ObjectDisposedException)

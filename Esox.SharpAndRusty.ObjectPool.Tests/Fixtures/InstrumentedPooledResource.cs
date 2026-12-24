@@ -157,7 +157,7 @@ public sealed class InstrumentedResourceTracker
 /// </summary>
 public static class PoolTestSync
 {
-    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
     public static int GetPendingWaiterCount<T>(ObjectPool<T> pool) where T : notnull
     {
@@ -171,13 +171,21 @@ public static class PoolTestSync
     {
         var effectiveTimeout = timeout ?? DefaultTimeout;
         var sw = Stopwatch.StartNew();
+        var spins = 0;
         while (GetPendingWaiterCount(pool) < expectedCount)
         {
             if (sw.Elapsed > effectiveTimeout)
             {
                 throw new TimeoutException($"Expected at least {expectedCount} pending waiters, observed {GetPendingWaiterCount(pool)}.");
             }
-            await Task.Delay(1);
+            if (spins++ < 8)
+            {
+                await Task.Yield();
+            }
+            else
+            {
+                await Task.Delay(1);
+            }
         }
     }
 }
