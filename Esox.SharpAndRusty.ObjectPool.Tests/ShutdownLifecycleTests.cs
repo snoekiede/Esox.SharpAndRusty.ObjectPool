@@ -192,11 +192,15 @@ public class ShutdownLifecycleTests
         var firstFactoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseFactory = new ManualResetEventSlim(false);
         var created = new ConcurrentBag<TrackedResource>();
+        var factoryCalls = 0;
 
-        var pool = new DynamicObjectPool<TrackedResource>(() =>
+        await using var pool = new DynamicObjectPool<TrackedResource>(() =>
         {
-            firstFactoryEntered.TrySetResult();
-            releaseFactory.Wait(TimeSpan.FromSeconds(5));
+            if (Interlocked.Increment(ref factoryCalls) == 1)
+            {
+                firstFactoryEntered.TrySetResult();
+                releaseFactory.Wait();
+            }
             var r = new TrackedResource();
             created.Add(r);
             return r;
@@ -215,10 +219,11 @@ public class ShutdownLifecycleTests
         finally
         {
             releaseFactory.Set();
+            await warmupTask.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
         await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
-        var warmupResult = await warmupTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var warmupResult = await warmupTask;
 
         Assert.True(warmupResult.IsFailure);
         Assert.True(warmupResult.TryGetError(out var error));
