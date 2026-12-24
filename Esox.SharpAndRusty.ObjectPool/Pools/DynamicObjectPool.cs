@@ -852,7 +852,22 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
-        PushAvailable(unwrapped);
+        if (!TryPushAvailable(unwrapped, out var publishException))
+        {
+            Logger?.LogError(publishException, "Pooling policy failed during dynamic pool return; conservatively retiring resource.");
+            ReleaseAvailableSlot();
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            if (!IsShuttingDownOrDisposed)
+            {
+                SignalCapacityAvailable();
+            }
+
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return Error.New($"Pooling policy failed during return: {publishException!.Message}", ErrorKind.InvalidOperation);
+        }
+
         if (IsShuttingDownOrDisposed)
         {
             DrainAvailableObjects();
@@ -1003,7 +1018,22 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         // Record return for eviction tracking
         _evictionManager?.RecordReturn(unwrapped);
 
-        PushAvailable(unwrapped);
+        if (!TryPushAvailable(unwrapped, out var publishException))
+        {
+            Logger?.LogError(publishException, "Pooling policy failed during dynamic pool async return; conservatively retiring resource.");
+            ReleaseAvailableSlot();
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            if (!IsShuttingDownOrDisposed)
+            {
+                SignalCapacityAvailable();
+            }
+
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return Error.New($"Pooling policy failed during return: {publishException!.Message}", ErrorKind.InvalidOperation);
+        }
+
         if (IsShuttingDownOrDisposed)
         {
             await DrainAvailableObjectsAsync().ConfigureAwait(false);
@@ -1283,8 +1313,17 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                         continue;
                     }
 
-                    // 5. Publish to AvailableObjects and guard against concurrent shutdown.
-                    PushAvailable(instance);
+                    // 5. Publish to available store and guard against concurrent shutdown.
+                    if (!TryPushAvailable(instance, out var publishException))
+                    {
+                        Logger?.LogError(publishException, "Pooling policy failed during warm-up; retiring object.");
+                        ReleaseAvailableSlot();
+                        errorCount++;
+                        errors.Add($"Pooling policy error: {publishException!.Message}");
+                        await RetireObjectAsync(instance, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                        continue;
+                    }
+
                     if (IsShuttingDownOrDisposed)
                     {
                         await DrainAvailableObjectsAsync().ConfigureAwait(false);

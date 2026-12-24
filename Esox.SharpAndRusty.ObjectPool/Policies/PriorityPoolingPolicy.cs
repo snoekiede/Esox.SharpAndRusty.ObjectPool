@@ -33,9 +33,12 @@ public class PriorityPoolingPolicy<T> : IPoolingPolicy<T> where T : notnull
     {
         ArgumentNullException.ThrowIfNull(item);
 
+        // Evaluate user-provided selector outside the lock to prevent reentrancy/deadlocks
+        // and leave internal queue state untouched if the selector throws.
+        var priority = _prioritySelector(item);
+
         lock (_lock)
         {
-            var priority = _prioritySelector(item);
             _priorityQueue.Enqueue(item, priority);
             _count++;
         }

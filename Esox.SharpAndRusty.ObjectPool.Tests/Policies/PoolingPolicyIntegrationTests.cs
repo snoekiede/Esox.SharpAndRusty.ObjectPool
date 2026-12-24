@@ -272,4 +272,228 @@ public class PoolingPolicyIntegrationTests
         Assert.Equal(0, pool.AvailableObjectCount);
         Assert.All(items, item => Assert.Equal(1, item.DisposeCount));
     }
+
+    [Fact(Timeout = 20_000)]
+    public async Task PrioritySelectorThrowsOnSyncReturn_DoesNotEscapeDispose_RetiresResource_ReleasesCapacity_AndWakesWaiter()
+    {
+        var throwOnReturn = false;
+        var created = new List<NamedResource>();
+        var config = new PoolConfiguration<NamedResource>
+        {
+            MaxActiveObjects = 1,
+            MaxPoolSize = 1,
+            PoolingPolicyType = PoolingPolicyType.Priority,
+            PrioritySelector = new Func<NamedResource, int>(r =>
+            {
+                if (throwOnReturn && r.Name == "R1")
+                {
+                    throw new InvalidOperationException("Priority selector boom");
+                }
+                return r.Priority;
+            })
+        };
+
+        await using var pool = new DynamicObjectPool<NamedResource>(() =>
+        {
+            var r = new NamedResource($"R{created.Count + 1}", created.Count + 1);
+            created.Add(r);
+            return r;
+        }, config);
+
+        var lease1 = pool.GetObject().Unwrap();
+        Assert.Equal("R1", lease1.Unwrap().Name);
+
+        // Register an async waiter blocked on MaxActiveObjects = 1
+        var waiterTask = pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        await Fixtures.PoolTestSync.WaitUntilWaiterCountAsync(pool, 1);
+
+        // Make selector throw when R1 is returned via Dispose()
+        throwOnReturn = true;
+        var disposeEx = Record.Exception(() => lease1.Dispose());
+        Assert.Null(disposeEx);
+
+        // R1 must be retired exactly once, and the waiter must wake and acquire R2
+        Assert.Equal(1, created[0].DisposeCount);
+
+        var waiterRes = await waiterTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(waiterRes.IsSuccess);
+        using (var lease2 = waiterRes.Unwrap())
+        {
+            Assert.Equal("R2", lease2.Unwrap().Name);
+        }
+
+        // Available slot was NOT leaked by R1's failed publication, so R2 fits into MaxPoolSize = 1
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(0, created[1].DisposeCount);
+
+        await pool.DisposeAsync();
+        Assert.Equal(1, created[0].DisposeCount);
+        Assert.Equal(1, created[1].DisposeCount);
+    }
+
+    [Fact(Timeout = 20_000)]
+    public async Task PrioritySelectorThrowsOnAsyncReturn_DoesNotEscapeDisposeAsync_RetiresResourceOnce()
+    {
+        var throwNow = false;
+        var r1 = new NamedResource("R1", 10);
+        var config = new PoolConfiguration<NamedResource>
+        {
+            MaxActiveObjects = 1,
+            MaxPoolSize = 1,
+            PoolingPolicyType = PoolingPolicyType.Priority,
+            PrioritySelector = new Func<NamedResource, int>(r =>
+            {
+                if (throwNow)
+                {
+                    throw new InvalidOperationException("Async return selector boom");
+                }
+                return r.Priority;
+            })
+        };
+
+        await using var pool = new ObjectPool<NamedResource>([r1], config);
+
+        var lease = (await pool.GetObjectAsync()).Unwrap();
+        throwNow = true;
+
+        var disposeAsyncEx = await Record.ExceptionAsync(async () => await lease.DisposeAsync());
+        Assert.Null(disposeAsyncEx);
+
+        Assert.Equal(1, r1.DisposeCount);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(0, pool.Statistics.CurrentAvailableObjects);
+
+        await pool.DisposeAsync();
+        Assert.Equal(1, r1.DisposeCount);
+    }
+
+    [Fact(Timeout = 20_000)]
+    public async Task PrioritySelectorThrowsDuringWarmUp_RetiresFailedItemOnce_AndReleasesAvailableSlot()
+    {
+        var counter = 0;
+        var created = new System.Collections.Concurrent.ConcurrentBag<NamedResource>();
+        var config = new PoolConfiguration<NamedResource>
+        {
+            MaxPoolSize = 3,
+            MaxActiveObjects = 3,
+            PoolingPolicyType = PoolingPolicyType.Priority,
+            PrioritySelector = new Func<NamedResource, int>(r =>
+            {
+                if (r.Name == "Item-2")
+                {
+                    throw new InvalidOperationException("Warm-up selector boom");
+                }
+                return r.Priority;
+            })
+        };
+
+        await using var pool = new DynamicObjectPool<NamedResource>(() =>
+        {
+            var id = Interlocked.Increment(ref counter);
+            var item = new NamedResource($"Item-{id}", id);
+            created.Add(item);
+            return item;
+        }, config);
+
+        var warmupResult = await pool.WarmUpAsync(3);
+        Assert.True(warmupResult.IsSuccess);
+
+        var status = pool.GetWarmupStatus();
+        Assert.Equal(Esox.SharpAndRusty.ObjectPool.Warmup.WarmupState.PartiallyCompleted, status.State);
+        Assert.Equal(2, status.ObjectsCreated);
+        Assert.Single(status.Errors);
+        Assert.Equal(2, pool.AvailableObjectCount);
+
+        var poisoned = created.Single(x => x.Name == "Item-2");
+        Assert.Equal(1, poisoned.DisposeCount);
+
+        // Acquire all 2 available + create 1 more = 3 active; returning all 3 must fit in MaxPoolSize = 3
+        // (proving Item-2's failed publication did NOT leak an available slot).
+        var l1 = pool.GetObject().Unwrap();
+        var l2 = pool.GetObject().Unwrap();
+        var l3 = pool.GetObject().Unwrap();
+        l1.Dispose();
+        l2.Dispose();
+        l3.Dispose();
+
+        Assert.Equal(3, pool.AvailableObjectCount);
+
+        await pool.DisposeAsync();
+        Assert.All(created, item => Assert.Equal(1, item.DisposeCount));
+    }
+
+    [Fact]
+    public void PrioritySelectorThrowsDuringBulkRestoration_RetiresPoisonedItemAndRestoresHealthyItems()
+    {
+        var a = new NamedResource("A", 10);
+        var b = new NamedResource("B", 5);
+        var c = new NamedResource("C", 1);
+        var poisonB = false;
+
+        var config = new PoolConfiguration<NamedResource>
+        {
+            MaxPoolSize = 3,
+            MaxActiveObjects = 3,
+            PoolingPolicyType = PoolingPolicyType.Priority,
+            PrioritySelector = new Func<NamedResource, int>(r =>
+            {
+                if (poisonB && ReferenceEquals(r, b))
+                {
+                    throw new InvalidOperationException("Restore selector boom");
+                }
+                return r.Priority;
+            })
+        };
+
+        using var pool = new QueryableObjectPool<NamedResource>([a, b, c], config);
+
+        // Query for C: pops A (10), pops B (5), matches C (1), then restores [A, B].
+        // B's restoration throws -> B must be retired once, A must be restored cleanly.
+        poisonB = true;
+        using (var leaseC = pool.GetObject(r => ReferenceEquals(r, c)).Unwrap())
+        {
+            Assert.Same(c, leaseC.Unwrap());
+        }
+
+        Assert.Equal(1, b.DisposeCount);
+        Assert.Equal(0, a.DisposeCount);
+        Assert.Equal(0, c.DisposeCount);
+        Assert.Equal(2, pool.AvailableObjectCount);
+
+        // Both A and C remain acquirable in priority order (A then C).
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        Assert.Same(a, r1.Unwrap());
+        Assert.Same(c, r2.Unwrap());
+    }
+
+    [Fact]
+    public void PriorityPoolingPolicy_SelectorRunsOutsideLock_AndPreservesStateOnThrow()
+    {
+        var observedCountInsideSelector = -1;
+        PriorityPoolingPolicy<NamedResource>? policy = null;
+        policy = new PriorityPoolingPolicy<NamedResource>(r =>
+        {
+            // Accessing GetAll() re-acquires the internal lock; would deadlock if Add held _lock across selector.
+            observedCountInsideSelector = policy!.GetAll().Count();
+            if (r.Name == "Throw")
+            {
+                throw new InvalidOperationException("Boom");
+            }
+            return r.Priority;
+        });
+
+        policy.Add(new NamedResource("OK", 10));
+        Assert.Equal(0, observedCountInsideSelector);
+        Assert.Equal(1, policy.Count);
+
+        Assert.Throws<InvalidOperationException>(() => policy.Add(new NamedResource("Throw", 20)));
+        Assert.Equal(1, observedCountInsideSelector);
+        Assert.Equal(1, policy.Count);
+        Assert.True(policy.TryTake(out var taken));
+        Assert.Equal("OK", taken!.Name);
+        Assert.Equal(0, policy.Count);
+    }
 }
