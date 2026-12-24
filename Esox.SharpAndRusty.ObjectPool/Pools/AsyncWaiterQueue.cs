@@ -86,6 +86,7 @@ internal sealed class AsyncWaiterQueue : IDisposable
                     {
                         toWake = current.Value;
                         toWake.WokenBy = signal;
+                        toWake.IsBroadcast = false;
                         _waiters.Remove(current);
                         Interlocked.Decrement(ref _waiterCount);
                         break;
@@ -131,6 +132,7 @@ internal sealed class AsyncWaiterQueue : IDisposable
                     {
                         toWake ??= new List<WaiterNode>(_waiters.Count);
                         current.Value.WokenBy = signal;
+                        current.Value.IsBroadcast = true;
                         toWake.Add(current.Value);
                         _waiters.Remove(current);
                         Interlocked.Decrement(ref _waiterCount);
@@ -205,6 +207,10 @@ internal sealed class AsyncWaiterQueue : IDisposable
         public readonly TaskCompletionSource<bool> Tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly WaiterInterest Interest = interest;
         public WaiterInterest WokenBy;
+        public bool IsBroadcast;
+        private int _forwarded;
+
+        public bool TryMarkForwarded() => Interlocked.CompareExchange(ref _forwarded, 1, 0) == 0;
     }
 
     internal readonly struct WaiterRegistration(
@@ -216,17 +222,33 @@ internal sealed class AsyncWaiterQueue : IDisposable
 
         /// <summary>
         /// Cancels this waiter registration and removes it from the queue.
-        /// If a signal already claimed and woke this waiter, forwards that signal to the next
-        /// matching waiter when <paramref name="forwardSignalIfAlreadyWoken"/> is true.
+        /// If a unicast <see cref="AsyncWaiterQueue.SignalOne"/> notification already woke this waiter,
+        /// forwards that signal at most once to the next matching waiter when
+        /// <paramref name="forwardSignalIfAlreadyWoken"/> is <c>true</c>.
+        /// Broadcast (<see cref="AsyncWaiterQueue.SignalAll"/>) notifications are never re-forwarded.
         /// </summary>
         public void Cancel(bool forwardSignalIfAlreadyWoken)
         {
             queue.TryRemove(listNode);
 
-            if (!waiterNode.Tcs.TrySetCanceled() &&
-                forwardSignalIfAlreadyWoken &&
+            if (!waiterNode.Tcs.TrySetCanceled() && forwardSignalIfAlreadyWoken)
+            {
+                ForwardSignalIfUnicast();
+            }
+        }
+
+        /// <summary>
+        /// Forwards a consumed unicast <see cref="AsyncWaiterQueue.SignalOne"/> notification
+        /// at most once to the next matching waiter, preserving its original <see cref="WaiterInterest"/> mask.
+        /// Safe to call after <see cref="Task"/> has completed with <c>true</c> if the waiter cancels,
+        /// times out, or exits without acquiring a resource. No-op for broadcast or disposal notifications.
+        /// </summary>
+        public void ForwardSignalIfUnicast()
+        {
+            if (!waiterNode.IsBroadcast &&
                 waiterNode.Tcs.Task.IsCompletedSuccessfully &&
-                waiterNode.Tcs.Task.Result)
+                waiterNode.Tcs.Task.Result &&
+                waiterNode.TryMarkForwarded())
             {
                 var signalToForward = waiterNode.WokenBy != 0
                     ? waiterNode.WokenBy

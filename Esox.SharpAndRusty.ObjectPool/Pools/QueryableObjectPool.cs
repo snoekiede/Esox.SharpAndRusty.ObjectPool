@@ -127,12 +127,19 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     }
 
     /// <summary>
-    /// Asynchronously get an object from the pool that matches the query
+    /// Asynchronously retrieves an object from the pool that satisfies <paramref name="query"/>.
+    /// <para>
+    /// <b>Cancellation policy:</b> If <paramref name="cancellationToken"/> is already cancelled upon entry
+    /// (while the pool is running), <see cref="OperationCanceledException"/> is thrown immediately without
+    /// scanning or registering a waiter. If cancellation or timeout occurs after receiving a unicast
+    /// notification (such as <see cref="WaiterInterest.CapacityAvailable"/>), the notification is forwarded
+    /// to the next matching waiter; broadcast notifications (<see cref="AsyncWaiterQueue.SignalAll"/>) are not re-forwarded.
+    /// </para>
     /// </summary>
-    /// <param name="query">The query to be performed</param>
-    /// <param name="timeout">Maximum time to wait for an object</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>A poolmodel</returns>
+    /// <param name="query">The query predicate.</param>
+    /// <param name="timeout">Maximum time to wait for an object (defaults to <see cref="PoolConfiguration{T}.DefaultTimeout"/>).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> containing the leased <see cref="PoolModel{T}"/> or an <see cref="Error"/>.</returns>
     public async Task<ExtendedResult<PoolModel<T>, Error>> GetObjectAsync(
         Func<T, bool> query,
         TimeSpan timeout = default,
@@ -140,12 +147,17 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
     {
         if (IsShuttingDownOrDisposed)
         {
-            return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Already disposed");
+            return PoolErrorExtensions.QueryablePoolDisposedError;
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         var effectiveTimeout = timeout == TimeSpan.Zero ? Configuration.DefaultTimeout : timeout;
 
-        Logger?.LogDebug(PoolConstants.Messages.StartingAsyncObjectRetrievalWithQueryAndTimeout, effectiveTimeout);
+        if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug(PoolConstants.Messages.StartingAsyncObjectRetrievalWithQueryAndTimeout, effectiveTimeout);
+        }
 
         var contendedBefore = HasActiveScanContention();
         var initialResult = TryGetObject(query, out var poolModel);
@@ -159,8 +171,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
         if (!initialResult.TryGetError(out var lastError))
         {
-            return ExtendedResult<PoolModel<T>, Error>.Err(
-                PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
+            return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.NoMatchingObjectsError);
         }
 
         if (!lastError.IsRetryableInAsyncWait())
@@ -175,12 +186,13 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
         {
             if (IsShuttingDownOrDisposed)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Already disposed");
+                return PoolErrorExtensions.QueryablePoolDisposedError;
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
-            var forwardOnCancel = lastError.GetPoolErrorKind() == PoolErrorKind.CapacityReached;
             var waiter = EnqueueAvailabilityWaiter(registeredInterest);
 
             contendedBefore = HasActiveScanContention();
@@ -189,27 +201,26 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
             if (retryResult.IsSuccess)
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 Logger?.LogDebug(PoolConstants.Messages.SuccessfullyRetrievedObjectWithQueryAsynchronously);
                 return poolModel!;
             }
 
             if (!retryResult.TryGetError(out lastError))
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
-                return ExtendedResult<PoolModel<T>, Error>.Err(
-                    PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.NoMatchingObjectsError);
             }
 
             if (!lastError.IsRetryableInAsyncWait())
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 return ExtendedResult<PoolModel<T>, Error>.Err(lastError);
             }
 
             if (GetWaiterInterest(lastError, sawScanContention) != registeredInterest)
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 continue;
             }
 
@@ -222,7 +233,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             }
             catch (OperationCanceledException)
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
 
                 if (cancellationToken.IsCancellationRequested)
                 {
@@ -235,20 +246,43 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             }
             catch
             {
-                waiter.Cancel(forwardSignalIfAlreadyWoken: forwardOnCancel);
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
                 throw;
             }
 
             if (!signalled)
             {
-                return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Already disposed");
+                return PoolErrorExtensions.QueryablePoolDisposedError;
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            OnAfterWaiterSignalledForTesting?.Invoke();
 
-            contendedBefore = HasActiveScanContention();
-            var postWaitResult = TryGetObject(query, out poolModel);
-            sawScanContention = contendedBefore || HasActiveScanContention();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                waiter.ForwardSignalIfUnicast();
+                Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalCancelled);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (timeoutCts.IsCancellationRequested)
+            {
+                waiter.ForwardSignalIfUnicast();
+                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingForObjectMatchingQueryFromPoolAfter, effectiveTimeout);
+                return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+            }
+
+            ExtendedResult<Unit, Error> postWaitResult;
+            try
+            {
+                contendedBefore = HasActiveScanContention();
+                postWaitResult = TryGetObject(query, out poolModel);
+                sawScanContention = contendedBefore || HasActiveScanContention();
+            }
+            catch
+            {
+                waiter.ForwardSignalIfUnicast();
+                throw;
+            }
 
             if (postWaitResult.IsSuccess)
             {
@@ -258,12 +292,19 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
 
             if (!postWaitResult.TryGetError(out lastError))
             {
-                return ExtendedResult<PoolModel<T>, Error>.Err(
-                    PoolErrorExtensions.Create(PoolErrorKind.Exhausted, PoolConstants.Messages.NoObjectsInPoolMatchingYourQuery));
+                if (!IsShuttingDownOrDisposed)
+                {
+                    waiter.ForwardSignalIfUnicast();
+                }
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.NoMatchingObjectsError);
             }
 
             if (!lastError.IsRetryableInAsyncWait())
             {
+                if (!IsShuttingDownOrDisposed)
+                {
+                    waiter.ForwardSignalIfUnicast();
+                }
                 return ExtendedResult<PoolModel<T>, Error>.Err(lastError);
             }
             // A non-matching object was returned or another waiter won; loop under the same overall timeout.

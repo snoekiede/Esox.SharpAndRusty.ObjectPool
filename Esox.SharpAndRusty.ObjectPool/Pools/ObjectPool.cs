@@ -46,6 +46,12 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly AsyncWaiterQueue _availabilityWaiters = new();
 
     /// <summary>
+    /// Optional internal test seam invoked immediately after a waiter receives a successful notification
+    /// and before post-notification cancellation/timeout checks and acquisition. Always <c>null</c> in production.
+    /// </summary>
+    internal Action? OnAfterWaiterSignalledForTesting { get; set; }
+
+    /// <summary>
     /// Reference-type ownership states tracked in <see cref="_ownedReferences"/>:
     /// <list type="bullet">
     /// <item><description><see cref="ReferenceStateAvailable"/> (0): Idle in <see cref="AvailableObjects"/>.</description></item>
@@ -852,21 +858,34 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     #endregion
 
     /// <summary>
-    /// Asynchronously get an object from the pool
+    /// Asynchronously retrieves an object from the pool, waiting up to <paramref name="timeout"/>
+    /// for transient availability failures (<see cref="PoolErrorKind.Exhausted"/> or
+    /// <see cref="PoolErrorKind.CapacityReached"/>).
+    /// <para>
+    /// <b>Cancellation policy:</b> If <paramref name="cancellationToken"/> is already cancelled upon entry
+    /// (while the pool is running), <see cref="OperationCanceledException"/> is thrown immediately without
+    /// acquiring a resource or registering a waiter. If cancellation or timeout occurs after receiving a
+    /// unicast notification and before acquisition, the notification is forwarded to the next matching waiter.
+    /// </para>
     /// </summary>
-    /// <param name="timeout">Maximum time to wait for an object</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>A poolmodel</returns>
+    /// <param name="timeout">Maximum time to wait for an object (defaults to <see cref="PoolConfiguration{T}.DefaultTimeout"/>).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> containing the leased <see cref="PoolModel{T}"/> or an <see cref="Error"/>.</returns>
     public async Task<ExtendedResult<PoolModel<T>, Error>> GetObjectAsync(TimeSpan timeout = default, CancellationToken cancellationToken = default)
     {
         if (IsShuttingDownOrDisposed)
         {
-            return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
+            return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.PoolDisposedError);
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         var effectiveTimeout = timeout == TimeSpan.Zero ? Configuration.DefaultTimeout : timeout;
 
-        Logger?.LogDebug("Starting async object retrieval with timeout: {Timeout}", effectiveTimeout);
+        if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+        {
+            Logger.LogDebug("Starting async object retrieval with timeout: {Timeout}", effectiveTimeout);
+        }
 
         var contendedBefore = HasActiveScanContention();
         var poolModel = GetObject();
@@ -893,8 +912,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         {
             if (IsShuttingDownOrDisposed)
             {
-                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.PoolDisposedError);
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             // Enqueue waiter before re-checking to prevent lost wakeups.
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
@@ -953,13 +974,38 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             if (!signalled)
             {
-                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.Create(PoolErrorKind.Disposed, "ObjectPool has been disposed"));
+                return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.PoolDisposedError);
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            contendedBefore = HasActiveScanContention();
-            poolModel = GetObject();
-            sawScanContention = contendedBefore || HasActiveScanContention();
+            OnAfterWaiterSignalledForTesting?.Invoke();
+
+            // Post-notification cancellation or timeout: forward unicast signal before exiting so
+            // other waiting consumers are not starved.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                waiter.ForwardSignalIfUnicast();
+                Logger?.LogDebug(PoolConstants.Messages.AsyncRetrievalCancelled);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (timeoutCts.IsCancellationRequested)
+            {
+                waiter.ForwardSignalIfUnicast();
+                Logger?.LogWarning(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout);
+                return PoolErrorExtensions.Create(PoolErrorKind.Timeout, string.Format(PoolConstants.Messages.TimeoutWaitingFormat, effectiveTimeout));
+            }
+
+            try
+            {
+                contendedBefore = HasActiveScanContention();
+                poolModel = GetObject();
+                sawScanContention = contendedBefore || HasActiveScanContention();
+            }
+            catch
+            {
+                waiter.ForwardSignalIfUnicast();
+                throw;
+            }
 
             if (poolModel.IsSuccess)
             {
@@ -969,6 +1015,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
             if (!poolModel.TryGetError(out lastError) || !lastError.IsRetryableInAsyncWait())
             {
+                if (!IsShuttingDownOrDisposed)
+                {
+                    waiter.ForwardSignalIfUnicast();
+                }
                 return poolModel;
             }
             // Another thread consumed the object/slot; loop and re-enqueue under the same overall timeout.
