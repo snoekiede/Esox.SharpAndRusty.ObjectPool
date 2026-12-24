@@ -65,6 +65,20 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     private TaskCompletionSource<bool>? _evictionIdleTcs;
 
     /// <summary>
+    /// Per-pool-instance logical execution flag set while <see cref="PerformEvictionCheck"/> is running.
+    /// Enables deadlock-free deferred shutdown when a custom eviction predicate, lifecycle hook, or
+    /// resource disposal callback invokes <see cref="ObjectPool{T}.Dispose()"/> or
+    /// <see cref="ObjectPool{T}.DisposeAsync()"/> on this pool.
+    /// </summary>
+    private readonly AsyncLocal<bool> _inEvictionExecution = new();
+
+    /// <summary>
+    /// Set to <c>1</c> when shutdown was initiated reentrantly from within <see cref="PerformEvictionCheck"/>
+    /// and must be finalized once the eviction pass exits.
+    /// </summary>
+    private int _deferredShutdownPending;
+
+    /// <summary>
     /// The constructor for the queryable object pool
     /// </summary>
     /// <param name="initialObjects">the initial objects</param>
@@ -277,6 +291,8 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             _evictionInFlight = 1;
         }
 
+        var previousEvictionContext = _inEvictionExecution.Value;
+        _inEvictionExecution.Value = true;
         try
         {
             var evictionManager = _evictionManager;
@@ -422,11 +438,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             {
                 _evictionInFlight = 0;
                 idleEvent = _evictionIdleEvent;
+                _evictionIdleEvent = null;
                 idleTcs = _evictionIdleTcs;
+                _evictionIdleTcs = null;
             }
+
+            _inEvictionExecution.Value = previousEvictionContext;
 
             idleEvent?.Set();
             idleTcs?.TrySetResult(true);
+
+            // If shutdown was initiated reentrantly from within this eviction pass,
+            // finalize draining, dispose eviction/circuit-breaker infrastructure, and
+            // signal completion to any waiting external Dispose()/DisposeAsync() callers.
+            if (Interlocked.Exchange(ref _deferredShutdownPending, 0) != 0)
+            {
+                CompleteDeferredShutdown();
+            }
         }
     }
 
@@ -1445,6 +1473,24 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
         }
 
         ctsToDispose?.Dispose();
+    }
+
+    /// <inheritdoc />
+    protected override bool IsInShutdownReentryContext() =>
+        base.IsInShutdownReentryContext() || _inEvictionExecution.Value;
+
+    /// <inheritdoc />
+    protected override bool ShouldDeferShutdownCompletion() => _inEvictionExecution.Value;
+
+    /// <inheritdoc />
+    protected override void OnDeferShutdown()
+    {
+        CancelAndTryDisposeShutdownCts();
+        // Disable and synchronously dispose the timer without awaiting callback completion
+        // (we are currently executing inside a callback of this eviction pass).
+        _evictionCheckTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+        _evictionCheckTimer?.Dispose();
+        Volatile.Write(ref _deferredShutdownPending, 1);
     }
 
     /// <inheritdoc />

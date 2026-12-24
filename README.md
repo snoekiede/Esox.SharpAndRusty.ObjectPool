@@ -154,6 +154,7 @@ Pools transition atomically through an explicit lifecycle: `Running → Disposin
 - **Available objects:** All currently idle objects are drained and retired once (synchronously in `Dispose()`, asynchronously in `DisposeAsync()`).
 - **Outstanding active leases:** Objects that are actively leased when shutdown begins are **not** disposed while in use. Consumers can finish using them and return them safely via `Dispose()`, `DisposeAsync()`, `ReturnObject()`, or `ReturnObjectAsync()`. On return, the pool retires each outstanding resource (instead of reintroducing it into the pool) and decrements active count.
 - **In-flight operations:** Resources created by a factory or finishing async validation while shutdown starts are retired once and never leased or made available.
+- **Reentrant shutdown (deferred completion):** Calling `Dispose()` or `DisposeAsync()` from inside a `CustomEvictionPredicate`, `OnEvict`, `OnDispose`/`OnDisposeAsync`, or a resource's `Dispose()`/`DisposeAsync()` never self-deadlocks. When initiated from within an active eviction pass (manual or timer-triggered), shutdown immediately transitions the pool to `Disposing`, rejects new acquisitions, wakes pending waiters with `PoolErrorKind.Disposed`, stops the eviction timer, and defers final draining/cleanup until the enclosing eviction pass exits — at which point the pool transitions to `Disposed` and unblocks any waiting external `Dispose()`/`DisposeAsync()` callers.
 
 ---
 

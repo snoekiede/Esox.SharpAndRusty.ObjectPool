@@ -137,9 +137,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     private readonly ManualResetEventSlim _shutdownSyncCompletedEvent = new(false);
 
     /// <summary>
-    /// Managed thread ID of the synchronous shutdown initiator, used to avoid re-entrant self-deadlock.
+    /// Managed thread ID of the synchronous shutdown initiator, used alongside <see cref="_inShutdownExecution"/>
+    /// to avoid re-entrant self-deadlock.
     /// </summary>
     private int _shutdownThreadId = -1;
+
+    /// <summary>
+    /// Per-pool-instance logical execution flag set while this pool's shutdown sequence is executing.
+    /// Flows across <c>await</c> continuations so reentrant <see cref="Dispose()"/> or <see cref="DisposeAsync()"/>
+    /// calls from resource disposal or lifecycle callbacks never self-deadlock, without affecting unrelated callers.
+    /// </summary>
+    private readonly AsyncLocal<bool> _inShutdownExecution = new();
 
     /// <summary>
     /// Gets the current internal lifecycle state of the pool.
@@ -1213,6 +1221,50 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Returns <c>true</c> when the current logical execution context is already inside this pool's
+    /// shutdown or an active derived-pool callback (such as eviction) that must not block waiting
+    /// for shutdown completion.
+    /// </summary>
+    protected virtual bool IsInShutdownReentryContext() => _inShutdownExecution.Value;
+
+    /// <summary>
+    /// Returns <c>true</c> when the current logical execution context should defer draining and
+    /// final shutdown completion until an enclosing operation (such as an active eviction pass) exits.
+    /// </summary>
+    protected virtual bool ShouldDeferShutdownCompletion() => false;
+
+    /// <summary>
+    /// Invoked when shutdown is initiated from a context where <see cref="ShouldDeferShutdownCompletion"/>
+    /// returned <c>true</c>. Performs immediate non-blocking shutdown preparation (such as cancelling
+    /// warm-up and stopping timers) and marks deferred completion pending.
+    /// </summary>
+    protected virtual void OnDeferShutdown()
+    {
+    }
+
+    /// <summary>
+    /// Completes a previously deferred shutdown after the enclosing operation has safely exited.
+    /// Drains any remaining available objects, runs <see cref="OnCompleteShutdown"/>, and transitions
+    /// the pool to <see cref="PoolLifecycleState.Disposed"/>.
+    /// </summary>
+    protected void CompleteDeferredShutdown()
+    {
+        var previousShutdownContext = _inShutdownExecution.Value;
+        _inShutdownExecution.Value = true;
+        try
+        {
+            DrainAvailableObjects();
+            OnCompleteShutdown();
+        }
+        finally
+        {
+            CompleteShutdown();
+            _inShutdownExecution.Value = previousShutdownContext;
+            GC.SuppressFinalize(this);
+        }
+    }
+
+    /// <summary>
     /// Asynchronously disposes the object pool and all currently available pooled objects.
     /// <para>
     /// <b>Outstanding lease semantics:</b> Objects that are actively leased when shutdown begins are
@@ -1224,19 +1276,41 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// for deterministically disposing every acquired <see cref="PoolModel{T}"/>.
     /// </para>
     /// <para>
-    /// Concurrent calls to <see cref="Dispose()"/> and <see cref="DisposeAsync()"/> are idempotent:
-    /// only the first caller executes shutdown and retires available resources, while concurrent
-    /// <see cref="DisposeAsync()"/> callers asynchronously await shutdown completion.
+    /// <b>Concurrent and reentrant shutdown semantics:</b> Concurrent calls to <see cref="Dispose()"/> and
+    /// <see cref="DisposeAsync()"/> are idempotent: only the first caller initiates shutdown and retires
+    /// available resources, while concurrent external <see cref="DisposeAsync()"/> callers asynchronously
+    /// await shutdown completion. Reentrant calls invoked from within a pool lifecycle callback, resource
+    /// disposal callback, or active eviction operation never self-deadlock: they immediately transition the
+    /// pool out of the running state (rejecting new acquisitions and waking pending waiters) and defer final
+    /// cleanup until the enclosing operation exits.
     /// </para>
     /// </summary>
     public virtual async ValueTask DisposeAsync()
     {
         if (!TryBeginShutdown(isAsync: true))
         {
+            if (IsInShutdownReentryContext())
+            {
+                return;
+            }
+
             await _shutdownCompletedTcs.Task.ConfigureAwait(false);
             return;
         }
 
+        if (ShouldDeferShutdownCompletion())
+        {
+            Logger?.LogInformation("Deferring asynchronous ObjectPool shutdown initiated from reentrant callback (Active: {Active}, Available: {Available})",
+                ActiveLeaseCount, AvailableObjectCount);
+
+            // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
+            _availabilityWaiters.Dispose();
+            OnDeferShutdown();
+            return;
+        }
+
+        var previousShutdownContext = _inShutdownExecution.Value;
+        _inShutdownExecution.Value = true;
         try
         {
             Logger?.LogInformation("Asynchronously disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
@@ -1252,6 +1326,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         finally
         {
             CompleteShutdown();
+            _inShutdownExecution.Value = previousShutdownContext;
             GC.SuppressFinalize(this);
         }
     }
@@ -1312,8 +1387,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// <see cref="PoolModel{T}.DisposeAsync"/>, without being reintroduced into the pool.
     /// </para>
     /// <para>
-    /// Concurrent calls to <see cref="Dispose()"/> and <see cref="DisposeAsync()"/> are idempotent:
-    /// only the first caller executes shutdown and retires available resources.
+    /// <b>Concurrent and reentrant shutdown semantics:</b> Concurrent calls to <see cref="Dispose()"/> and
+    /// <see cref="DisposeAsync()"/> are idempotent: only the first caller initiates shutdown and retires
+    /// available resources. Reentrant calls invoked from within a pool lifecycle callback, resource disposal
+    /// callback, or active eviction operation never self-deadlock: they immediately transition the pool out of
+    /// the running state and defer final cleanup until the enclosing operation exits.
     /// </para>
     /// </summary>
     public void Dispose()
@@ -1334,6 +1412,11 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         if (!TryBeginShutdown(isAsync: false))
         {
+            if (IsInShutdownReentryContext())
+            {
+                return;
+            }
+
             // If another thread initiated synchronous shutdown, wait for it to finish
             // (avoiding re-entrant self-deadlock and never blocking synchronously on an async DisposeAsync).
             if (Volatile.Read(ref _lifecycleState) == LifecycleDisposingSync &&
@@ -1345,6 +1428,19 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return;
         }
 
+        if (ShouldDeferShutdownCompletion())
+        {
+            Logger?.LogInformation("Deferring synchronous ObjectPool shutdown initiated from reentrant callback (Active: {Active}, Available: {Available})",
+                ActiveLeaseCount, AvailableObjectCount);
+
+            // Immediately wake all pending async waiters with PoolErrorKind.Disposed.
+            _availabilityWaiters.Dispose();
+            OnDeferShutdown();
+            return;
+        }
+
+        var previousShutdownContext = _inShutdownExecution.Value;
+        _inShutdownExecution.Value = true;
         try
         {
             Logger?.LogInformation("Disposing ObjectPool with {Active} outstanding active leases and {Available} available objects",
@@ -1360,6 +1456,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
         finally
         {
             CompleteShutdown();
+            _inShutdownExecution.Value = previousShutdownContext;
         }
     }
 
