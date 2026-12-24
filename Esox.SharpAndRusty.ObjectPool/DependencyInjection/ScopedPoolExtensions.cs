@@ -206,31 +206,36 @@ public static class ScopedPoolBuilderExtensions
     extension<T>(ObjectPoolBuilder<T> builder) where T : class
     {
         /// <summary>
-        /// Configures the pool to be scoped by tenant
+        /// Not supported. Use <see cref="ScopedPoolExtensions"/> (<c>AddTenantScopedObjectPool&lt;T&gt;()</c>) instead.
         /// </summary>
+        [Obsolete("Fluent tenant scoping is not supported. Use IServiceCollection.AddTenantScopedObjectPool<T>() instead.")]
         public ObjectPoolBuilder<T> WithTenantScoping(string tenantHeaderName = "X-Tenant-Id")
         {
-            // Configuration would be applied when building the pool
-            // For now, just return the builder as scoping is managed separately
-            return builder;
+            throw new NotSupportedException(
+                "Fluent tenant scoping is not supported on ObjectPoolBuilder<T>. " +
+                "Use IServiceCollection.AddTenantScopedObjectPool<T>() instead.");
         }
 
         /// <summary>
-        /// Configures the pool to be scoped by user
+        /// Not supported. Use <see cref="ScopedPoolExtensions"/> (<c>AddCustomScopedObjectPool&lt;T&gt;()</c> or <c>AddAmbientScopedObjectPool&lt;T&gt;()</c>) instead.
         /// </summary>
+        [Obsolete("Fluent user scoping is not supported. Use IServiceCollection.AddCustomScopedObjectPool<T>() or AddAmbientScopedObjectPool<T>() with PoolScope.FromUser() instead.")]
         public ObjectPoolBuilder<T> WithUserScoping(string userClaimType = "sub")
         {
-            // Configuration would be applied when building the pool
-            return builder;
+            throw new NotSupportedException(
+                "Fluent user scoping is not supported on ObjectPoolBuilder<T>. " +
+                "Use IServiceCollection.AddCustomScopedObjectPool<T>() or AddAmbientScopedObjectPool<T>() with PoolScope.FromUser() instead.");
         }
 
         /// <summary>
-        /// Configures the pool to be scoped by custom logic
+        /// Not supported. Use <see cref="ScopedPoolExtensions"/> (<c>AddCustomScopedObjectPool&lt;T&gt;()</c>) instead.
         /// </summary>
+        [Obsolete("Fluent custom scoping is not supported. Use IServiceCollection.AddCustomScopedObjectPool<T>() instead.")]
         public ObjectPoolBuilder<T> WithCustomScoping(Func<PoolScope> scopeResolver)
         {
-            // Configuration would be applied when building the pool
-            return builder;
+            throw new NotSupportedException(
+                "Fluent custom scoping is not supported on ObjectPoolBuilder<T>. " +
+                "Use IServiceCollection.AddCustomScopedObjectPool<T>() instead.");
         }
     }
 }
