@@ -7,10 +7,21 @@ namespace Esox.SharpAndRusty.ObjectPool.Models;
 /// Represents an exclusive lease for an object managed by an <see cref="IObjectPool{T}"/>.
 /// <para>
 /// Implements both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/> so consumers can return
-/// pooled resources using either <c>using</c> or <c>await using</c>, as well as explicitly via
+/// pooled resources deterministically using <c>using</c> or <c>await using</c>, as well as explicitly via
 /// <see cref="IObjectPool{T}.ReturnObject"/> or <see cref="IObjectPool{T}.ReturnObjectAsync"/>.
-/// All return paths share the same atomic lease ownership guard, guaranteeing that a lease is returned
+/// All return paths share the same atomic lease ownership state, guaranteeing that a lease is returned
 /// or retired at most once.
+/// </para>
+/// <para>
+/// <b>Ownership contract &amp; abandoned leases:</b> Consumers are responsible for deterministically
+/// returning every acquired <see cref="PoolModel{T}"/> (preferably via <c>using</c> or <c>await using</c>)
+/// and must not retain or use the unwrapped resource beyond the lifetime of the lease.
+/// <see cref="PoolModel{T}"/> intentionally does <b>not</b> define a finalizer: garbage collection of an
+/// abandoned lease wrapper never returns the underlying resource to the pool, never disposes a resource
+/// that consumer code may still reference, and never runs user callbacks on the finalizer thread.
+/// As a consequence, an abandoned lease retains its active capacity slot until explicitly returned,
+/// which can be monitored via <see cref="PoolStatistics.CurrentActiveObjects"/>,
+/// <see cref="IPoolHealth.GetHealthStatus"/>, or <c>objectpool.objects.active</c> telemetry.
 /// </para>
 /// <para>
 /// <b>Choosing a return mechanism:</b>
@@ -24,17 +35,22 @@ namespace Esox.SharpAndRusty.ObjectPool.Models;
 /// <typeparam name="T">The type of the object being pooled.</typeparam>
 public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
 {
+    private const int StateActive = 0;
+    private const int StateReturnClaimed = 1;
+    private const int StateDisposeStarted = 2;
+
     private readonly T _value;
 
     private readonly IObjectPool<T> _pool;
 
     private readonly long _leaseId;
 
-    private int _returnGuard;
-
-    private int _disposeGuard;
-
-    private int _disposed;
+    /// <summary>
+    /// Atomic bitmask coordinating ownership transitions across <see cref="Dispose"/>,
+    /// <see cref="DisposeAsync"/>, <see cref="IObjectPool{T}.ReturnObject"/>, and
+    /// <see cref="IObjectPool{T}.ReturnObjectAsync"/>.
+    /// </summary>
+    private int _state;
 
     /// <summary>
     /// Initializes a new instance of <see cref="PoolModel{T}"/>.
@@ -72,7 +88,7 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
             return false;
         }
 
-        if (Interlocked.CompareExchange(ref _returnGuard, 1, 0) != 0)
+        if ((Interlocked.Or(ref _state, StateReturnClaimed) & StateReturnClaimed) != 0)
         {
             value = default!;
             leaseId = 0;
@@ -81,13 +97,12 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
 
         value = _value;
         leaseId = _leaseId;
-        Volatile.Write(ref _disposed, 1);
-        GC.SuppressFinalize(this);
         return true;
     }
 
     /// <summary>
     /// Unwraps the underlying pooled resource.
+    /// Do not retain or use the returned reference after this lease has been disposed or returned.
     /// </summary>
     /// <returns>The pooled resource owned by this lease.</returns>
     /// <exception cref="ObjectDisposedException">
@@ -97,14 +112,14 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
     /// </exception>
     public T Unwrap()
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) != StateActive, this);
         return this._value;
     }
 
     /// <summary>
     /// Synchronously returns this lease to the owning pool via <see cref="IObjectPool{T}.ReturnObject"/>.
     /// <para>
-    /// Thread-safe and idempotent: participates in the same atomic lease ownership guard as
+    /// Thread-safe and idempotent: participates in the same atomic lease ownership state as
     /// <see cref="DisposeAsync"/>, <see cref="IObjectPool{T}.ReturnObject"/>, and
     /// <see cref="IObjectPool{T}.ReturnObjectAsync"/>.
     /// </para>
@@ -119,8 +134,13 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
     /// </summary>
     public void Dispose()
     {
-        DisposeInternal();
-        GC.SuppressFinalize(this);
+        if (Interlocked.Or(ref _state, StateDisposeStarted) != StateActive)
+        {
+            return;
+        }
+
+        _ = this._pool.ReturnObject(this);
+        Interlocked.Or(ref _state, StateReturnClaimed);
     }
 
     /// <summary>
@@ -131,7 +151,7 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
     /// resources), and deferred retirement during pool shutdown without blocking or sync-over-async.
     /// </para>
     /// <para>
-    /// Thread-safe and idempotent: participates in the same atomic lease ownership guard as
+    /// Thread-safe and idempotent: participates in the same atomic lease ownership state as
     /// <see cref="Dispose"/>, <see cref="IObjectPool{T}.ReturnObject"/>, and
     /// <see cref="IObjectPool{T}.ReturnObjectAsync"/>. Completes synchronously with zero heap allocation
     /// when the lease has already been returned or when <see cref="IObjectPool{T}.ReturnObjectAsync"/>
@@ -149,17 +169,7 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
     /// <returns>A <see cref="ValueTask"/> representing the asynchronous return operation.</returns>
     public ValueTask DisposeAsync()
     {
-        if (Interlocked.CompareExchange(ref _disposeGuard, 1, 0) != 0)
-        {
-            Volatile.Write(ref _disposed, 1);
-            return ValueTask.CompletedTask;
-        }
-
-        Volatile.Write(ref _disposed, 1);
-        GC.SuppressFinalize(this);
-
-        // If already claimed by an explicit ReturnObject / ReturnObjectAsync call, do not touch the pool.
-        if (Volatile.Read(ref _returnGuard) != 0)
+        if (Interlocked.Or(ref _state, StateDisposeStarted) != StateActive)
         {
             return ValueTask.CompletedTask;
         }
@@ -168,7 +178,7 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
         if (returnTask.IsCompletedSuccessfully)
         {
             _ = returnTask.GetAwaiter().GetResult();
-            Interlocked.Exchange(ref _returnGuard, 1);
+            Interlocked.Or(ref _state, StateReturnClaimed);
             return ValueTask.CompletedTask;
         }
 
@@ -183,46 +193,7 @@ public sealed class PoolModel<T> : IDisposable, IAsyncDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _returnGuard, 1);
+            Interlocked.Or(ref _state, StateReturnClaimed);
         }
-    }
-
-    /// <summary>
-    /// Finalizer safety net for abandoned leases whose holders never called <see cref="Dispose"/>,
-    /// <see cref="DisposeAsync"/>, <see cref="IObjectPool{T}.ReturnObject"/>, or
-    /// <see cref="IObjectPool{T}.ReturnObjectAsync"/>.
-    /// Safely returns or retires the leased object without throwing on the finalizer thread.
-    /// </summary>
-    ~PoolModel()
-    {
-        try
-        {
-            DisposeInternal();
-        }
-        catch
-        {
-            // Never allow exceptions to escape the finalizer thread.
-        }
-    }
-
-    private void DisposeInternal()
-    {
-        if (Interlocked.CompareExchange(ref _disposeGuard, 1, 0) != 0)
-        {
-            Volatile.Write(ref _disposed, 1);
-            return;
-        }
-
-        Volatile.Write(ref _disposed, 1);
-
-        // If already claimed by an explicit ReturnObject / ReturnObjectAsync call, do not touch the pool.
-        if (Volatile.Read(ref _returnGuard) != 0)
-        {
-            return;
-        }
-
-        _ = this._pool.ReturnObject(this);
-        Interlocked.Exchange(ref _returnGuard, 1);
     }
 }
-

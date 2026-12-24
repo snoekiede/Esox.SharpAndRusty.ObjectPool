@@ -23,7 +23,7 @@ This document describes the BenchmarkDotNet suite in [Esox.SharpAndRusty.ObjectP
 
 | Capability | `Microsoft.Extensions.ObjectPool` | `Esox.SharpAndRusty.ObjectPool` |
 |---|---|---|
-| Exclusive lease ownership / double-return guard | No (caller can return twice or use after return) | Yes (`PoolModel<T>` unique lease ID + atomic return guard + finalizer safety net) |
+| Exclusive lease ownership / double-return guard | No (caller can return twice or use after return) | Yes (`PoolModel<T>` unique lease ID + atomic return guard; no finalizer) |
 | Atomic `MaxActiveObjects` enforcement | No (creates unbounded instances on demand) | Yes (atomic CAS capacity reservation) |
 | Reference-identity duplicate protection | No | Yes (`_ownedReferences` + `ReferenceEqualityComparer`) |
 | Result-based error handling (`ExtendedResult<T, Error>`) | No (always returns an instance or throws) | Yes (typed `PoolErrorKind`) |
@@ -218,7 +218,7 @@ The remaining bookkeeping structures in `ObjectPool<T>` and derived pools mainta
 
 ### Remaining Bottlenecks & Conscious Trade-offs
 
-- **Remaining `136 B/op` on sync acquire/return:** Consists of `new PoolModel<T>` (including finalizer queue registration + `GC.SuppressFinalize`) and `ConcurrentStack<T>.Push()` node allocation. Keeping `PoolModel<T>` as a reference type with a finalizer safety net was intentionally retained over unsafe/pooled wrapper reuse to preserve public API compatibility and abandoned-lease leak protection.
+- **Remaining `128 B/op` on sync acquire/return (after removing `~PoolModel()`):** Removing the `PoolModel<T>` finalizer and consolidating its 3 guard fields into a single `int _state` bitmask cut sync acquire/return by ~20–25% (`167.6 ns / 136 B` → `128.8 ns / 128 B`, `7.76M ops/s`) and `await using` by ~21.5% (`211.1 ns / 208 B` → `165.7 ns / 200 B`, `6.04M ops/s`). The remaining `128 B/op` consists of `new PoolModel<T>` (40 B) and `ConcurrentStack<T>.Push()` node allocation; keeping `PoolModel<T>` as a reference type without wrapper reuse preserves public API compatibility and ownership safety.
 - **Remaining `ActiveObjects` field:** `protected ConcurrentDictionary<T, byte> ActiveObjects` is retained on `ObjectPool<T>` for binary/source compatibility with any external subclasses, but is no longer mutated on the hot path.
 - **`QueryableObjectPool<T>` predicate scans:** `ArrayPool<T>.Shared` eliminated temporary stack/array allocations (`-55%` bytes), leaving only `ConcurrentStack<T>.PushRange` node allocations (`O(K)`). Switching to an array-backed storage strategy would eliminate those remaining allocations at the cost of higher synchronization complexity.
 

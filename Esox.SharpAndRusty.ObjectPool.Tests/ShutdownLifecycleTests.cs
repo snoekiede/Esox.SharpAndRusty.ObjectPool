@@ -493,33 +493,38 @@ public class ShutdownLifecycleTests
     }
 
     [Fact]
-    public void AbandonedLeaseAfterShutdown_FinalizerRetiresResourceExactlyOnce()
+    public void AbandonedLeaseAfterShutdown_GarbageCollectionDoesNotDisposeStillReferencedResource()
     {
         var resource = new TrackedResource();
         var pool = new ObjectPool<TrackedResource>([resource]);
 
-        AcquireAndAbandonLease(pool);
+        var leaseRef = AcquireUnwrapAndAbandonLease(pool, out var unwrapped);
+        Assert.Same(resource, unwrapped);
 
-        // Pool shutdown does not dispose the active lease while it is still live.
+        // Pool shutdown must not dispose an actively leased resource.
         pool.Dispose();
 
-        // Trigger GC + finalizers so the abandoned PoolModel<T> finalizer retires the resource.
-        for (var i = 0; i < 3 && resource.TotalDisposeCount == 0; i++)
+        // Force garbage collection until the abandoned PoolModel<T> wrapper is collected.
+        for (var i = 0; i < 5 && leaseRef.IsAlive; i++)
         {
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         }
 
-        Assert.Equal(1, resource.TotalDisposeCount);
+        Assert.False(leaseRef.IsAlive);
+        // Consumer still holds a strong reference to the unwrapped resource: GC must never dispose it.
+        Assert.Equal(0, unwrapped.TotalDisposeCount);
         Assert.Equal(0, pool.AvailableObjectCount);
-        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+        GC.KeepAlive(unwrapped);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void AcquireAndAbandonLease(ObjectPool<TrackedResource> pool)
+    private static WeakReference AcquireUnwrapAndAbandonLease(ObjectPool<TrackedResource> pool, out TrackedResource resource)
     {
         var lease = pool.GetObject().Unwrap();
-        Assert.NotNull(lease.Unwrap());
-        // Intentionally drop lease without calling Dispose() or ReturnObject().
+        resource = lease.Unwrap();
+        return new WeakReference(lease);
     }
 }

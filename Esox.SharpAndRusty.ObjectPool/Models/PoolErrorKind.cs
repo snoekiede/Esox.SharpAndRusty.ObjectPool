@@ -55,7 +55,13 @@ public enum PoolErrorKind
     /// <summary>
     /// A warm-up operation is already in progress on the pool.
     /// </summary>
-    WarmupInProgress
+    WarmupInProgress,
+
+    /// <summary>
+    /// A user-provided custom eviction predicate threw an exception while evaluating a pooled resource.
+    /// The affected resource was conservatively retired.
+    /// </summary>
+    EvictionFailure
 }
 
 /// <summary>
@@ -77,6 +83,7 @@ public static class PoolErrorExtensions
     internal static readonly Error PoolAtMaxSizeError = Create(PoolErrorKind.CapacityReached, Constants.PoolConstants.Messages.PoolAtMaxSize);
     internal static readonly Error DuplicateActiveLeaseError = Create(PoolErrorKind.DuplicateResource, "Resource instance is already actively leased.");
     internal static readonly Error DuplicateFactoryResourceError = Create(PoolErrorKind.DuplicateResource, "Factory returned a duplicate reference instance that is already owned by the pool.");
+    internal static readonly Error EvictionPredicateFailedError = Create(PoolErrorKind.EvictionFailure, "Custom eviction predicate threw an exception; resource was conservatively retired.");
 
     /// <summary>
     /// Creates an <see cref="Error"/> tagged with the specified <see cref="PoolErrorKind"/> and matching <see cref="ErrorKind"/>.
@@ -95,6 +102,7 @@ public static class PoolErrorExtensions
             PoolErrorKind.InvalidLease => ErrorKind.InvalidInput,
             PoolErrorKind.DuplicateResource => ErrorKind.InvalidOperation,
             PoolErrorKind.WarmupInProgress => ErrorKind.InvalidOperation,
+            PoolErrorKind.EvictionFailure => ErrorKind.InvalidOperation,
             _ => ErrorKind.Other
         };
 

@@ -289,9 +289,9 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             var maxEvictions = evictionManager.MaxEvictionsPerRun;
             var evictedCount = 0;
 
-            // Phase 1: Identify expired candidates without popping items from AvailableObjects so
+            // Phase 1: Identify expired (or predicate-failed) candidates without popping items from AvailableObjects so
             // slow predicates or healthy checks never hide available objects from concurrent consumers.
-            HashSet<T>? expiredCandidates = null;
+            Dictionary<T, EvictionManager<T>.EvictionEvaluation>? expiredCandidates = null;
             foreach (var candidate in AvailableObjects)
             {
                 if (IsShuttingDownOrDisposed)
@@ -299,12 +299,13 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                     break;
                 }
 
-                if (evictionManager.ShouldEvict(candidate))
+                if (evictionManager.TryEvaluateEviction(candidate, out var evaluation) &&
+                    evaluation.Decision != EvictionManager<T>.EvictionDecision.Keep)
                 {
                     expiredCandidates ??= !typeof(T).IsValueType
-                        ? new HashSet<T>(ReferenceEqualityComparer<T>.Instance)
-                        : new HashSet<T>();
-                    expiredCandidates.Add(candidate);
+                        ? new Dictionary<T, EvictionManager<T>.EvictionEvaluation>(ReferenceEqualityComparer<T>.Instance)
+                        : new Dictionary<T, EvictionManager<T>.EvictionEvaluation>();
+                    expiredCandidates.TryAdd(candidate, evaluation);
                     if (expiredCandidates.Count >= maxEvictions)
                     {
                         break;
@@ -312,45 +313,78 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 }
             }
 
-            // Phase 2: If any candidates expired, claim them in a single O(N) pass using ArrayPool<T>
-            // (eliminating the previous O(K * N) per-object re-scan).
+            // Phase 2: If any candidates expired or threw in their predicate, claim them in a single O(N) pass
+            // using ArrayPool<T> without redundantly re-invoking predicates unless the item was concurrently reused.
             if (expiredCandidates is { Count: > 0 } && !IsShuttingDownOrDisposed)
             {
                 var maxToScan = AvailableObjectCount;
                 T[]? retainedBuffer = null;
                 var retainedCount = 0;
+                T? currentItem = default;
+                var hasCurrentItem = false;
 
                 try
                 {
                     for (var scanned = 0; scanned < maxToScan && expiredCandidates.Count > 0; scanned++)
                     {
-                        if (IsShuttingDownOrDisposed || !TryPopAvailable(out var item))
+                        if (IsShuttingDownOrDisposed || !TryPopAvailable(out var popped))
                         {
                             break;
                         }
 
-                        if (expiredCandidates.Remove(item) && evictionManager.TryConsumeEviction(item))
+                        currentItem = popped;
+                        hasCurrentItem = true;
+
+                        if (expiredCandidates.Remove(popped, out var initialEval))
                         {
-                            ReleaseAvailableSlot();
-                            RetireObject(item, ObjectRetirementReason.Eviction);
-                            evictedCount++;
-                            if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+                            var finalEval = evictionManager.TryConfirmOrReevaluateEviction(popped, initialEval);
+                            if (finalEval.Decision != EvictionManager<T>.EvictionDecision.Keep)
                             {
-                                Logger.LogDebug("Evicted object from pool");
+                                evictionManager.CommitEviction(popped, finalEval);
+                                ReleaseAvailableSlot();
+                                hasCurrentItem = false;
+                                RetireObject(popped, ObjectRetirementReason.Eviction);
+                                evictedCount++;
+                                if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+                                {
+                                    Logger.LogDebug("Evicted object from pool");
+                                }
+                                continue;
                             }
                         }
-                        else
-                        {
-                            AppendToRetainedBuffer(ref retainedBuffer, ref retainedCount, item);
-                        }
+
+                        AppendToRetainedBuffer(ref retainedBuffer, ref retainedCount, popped);
+                        hasCurrentItem = false;
                     }
                 }
                 finally
                 {
+                    if (hasCurrentItem && currentItem is not null)
+                    {
+                        ReleaseAvailableSlot();
+                        RetireObject(currentItem, ObjectRetirementReason.Eviction);
+                    }
+
                     if (retainedCount > 0 && retainedBuffer is not null)
                     {
-                        Array.Reverse(retainedBuffer, 0, retainedCount);
-                        PushAvailableRange(retainedBuffer, 0, retainedCount);
+                        if (IsShuttingDownOrDisposed)
+                        {
+                            // Shutdown takes strict precedence over restoration: retire directly without republishing.
+                            for (var i = 0; i < retainedCount; i++)
+                            {
+                                ReleaseAvailableSlot();
+                                RetireObject(retainedBuffer[i], ObjectRetirementReason.PoolShutdown);
+                            }
+                        }
+                        else
+                        {
+                            Array.Reverse(retainedBuffer, 0, retainedCount);
+                            PushAvailableRange(retainedBuffer, 0, retainedCount);
+                            if (IsShuttingDownOrDisposed)
+                            {
+                                DrainAvailableObjects();
+                            }
+                        }
                     }
 
                     if (retainedBuffer is not null)
@@ -486,10 +520,25 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                     return PoolErrorExtensions.Create(PoolErrorKind.Disposed, "Object has been disposed");
                 }
 
-                if (_evictionManager is not null && _evictionManager.ShouldEvict(result))
+                if (_evictionManager is not null &&
+                    _evictionManager.TryEvaluateEviction(result, out var evictionEvaluation) &&
+                    evictionEvaluation.Decision != EvictionManager<T>.EvictionDecision.Keep)
                 {
-                    Logger?.LogDebug("Object expired, trying to evict");
+                    _evictionManager.CommitEviction(result, evictionEvaluation);
                     RetireObject(result, ObjectRetirementReason.Eviction);
+
+                    if (evictionEvaluation.Decision == EvictionManager<T>.EvictionDecision.PredicateFailed)
+                    {
+                        Logger?.LogError(
+                            evictionEvaluation.Exception,
+                            "Custom eviction predicate threw during acquisition; conservatively retired resource.");
+                        return PoolErrorExtensions.EvictionPredicateFailedError;
+                    }
+
+                    if (Logger is not null && Logger.IsEnabled(LogLevel.Debug))
+                    {
+                        Logger.LogDebug("Object expired, trying to evict");
+                    }
                     continue;
                 }
 

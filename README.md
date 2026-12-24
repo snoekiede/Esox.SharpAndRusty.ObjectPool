@@ -106,7 +106,7 @@ ObjectPool<T>  (implements IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposabl
 | `ObjectPool<T>` | Fixed-size pool initialized with a caller-supplied collection of resources. Enforces `MaxPoolSize` and `MaxActiveObjects`, unique lease ownership, validation on return, async waiting, metrics, health checks, and coordinated shutdown. | Fixed-capacity resource sets (pre-allocated buffers, fixed worker handles, hardware/license slots) where new instances must not be created dynamically. |
 | `DynamicObjectPool<T>` | Extends `ObjectPool<T>` with on-demand factory creation, circuit breaker protection, TTL/idle/custom eviction, sync/async lifecycle hooks, and bounded-parallelism warm-up (`IObjectPoolWarmer<T>`). | Database connections, HTTP/gRPC clients, serializers, or expensive objects whose count should scale on demand up to configured limits. |
 | `QueryableObjectPool<T>` | Extends `ObjectPool<T>` with predicate-based synchronous and asynchronous retrieval (`GetObject(Func<T, bool>)`, `TryGetObject`, `GetObjectAsync(Func<T, bool>, ...)`). | Heterogeneous fixed pools where callers need a specific matching instance (e.g., a connection for a specific shard or a resource in a specific state). |
-| `PoolModel<T>` | Exclusive lease handle wrapping a checked-out resource. Implements both `IDisposable` and `IAsyncDisposable`, enforces single-return ownership, throws `ObjectDisposedException` from `Unwrap()` after return, and includes a finalizer safety net for abandoned leases. | Scoped consumer access (`using` or `await using`) guaranteeing that resources cannot be double-returned or accessed through a stale lease. |
+| `PoolModel<T>` | Exclusive lease handle wrapping a checked-out resource. Implements both `IDisposable` and `IAsyncDisposable`, enforces single-return ownership, and throws `ObjectDisposedException` from `Unwrap()` after return. Intentionally has no finalizer. | Scoped consumer access (`using` or `await using`) guaranteeing deterministic return and preventing double-return or stale-lease interference. |
 
 ---
 
@@ -124,8 +124,10 @@ ObjectPool<T>  (implements IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposabl
   - **Automatic (`using` / `await using`):** Disposing a `PoolModel<T>` calls `ReturnObject` (`Dispose`) or `ReturnObjectAsync` (`DisposeAsync`). Unsuccessful return results (validation failure, `MaxPoolSize` overflow, or pool shutdown) do **not** throw from disposal; the pool retires the resource and releases active capacity.
   - **Explicit (`pool.ReturnObject(lease)` / `pool.ReturnObjectAsync(lease)`):** Returns `ExtendedResult<Unit, Error>` so callers can inspect failures such as `PoolErrorKind.ValidationFailed`, `PoolErrorKind.CapacityReached`, or `PoolErrorKind.InvalidLease`.
 - **Single-return guarantee:** `Dispose()`, `DisposeAsync()`, `ReturnObject()`, and `ReturnObjectAsync()` share the same atomic ownership guard. Calling any combination sequentially or concurrently returns or retires the lease at most once.
-- **Use-after-return protection:** Once ownership is relinquished through any return or disposal path, `lease.Unwrap()` throws `ObjectDisposedException`.
-- **Abandoned lease safety net:** If a `PoolModel<T>` is garbage-collected without ever being disposed or returned, its finalizer attempts to return or retire the underlying resource without throwing on the finalizer thread.
+- **Use-after-return protection & ownership contract:** Once ownership is relinquished through any return or disposal path, `lease.Unwrap()` throws `ObjectDisposedException`. Consumers **must not** retain or use the unwrapped `T` reference beyond the lifetime of its `PoolModel<T>` lease; doing so violates the exclusive ownership contract.
+- **Abandoned leases (no finalizer):** Consumers are responsible for deterministically disposing every acquired `PoolModel<T>` via `using`, `await using`, `ReturnObject()`, or `ReturnObjectAsync()`. `PoolModel<T>` intentionally does **not** define a finalizer:
+  - Garbage collection of an unreachable `PoolModel<T>` wrapper **never** returns the underlying resource to the pool (preventing concurrent aliasing if consumer code still holds the unwrapped `T`), **never** disposes a resource that may still be in use, and **never** runs user validation, lifecycle hooks, or logging on the finalizer thread.
+  - An abandoned lease continues to occupy its `MaxActiveObjects` capacity slot and reference ownership entry until explicitly returned (even across pool shutdown). Monitor `Statistics.CurrentActiveObjects`, `IPoolHealth.GetHealthStatus()`, or the `objectpool.objects.active` metric to detect lease leaks in production.
 
 ---
 
@@ -171,6 +173,7 @@ All pool operations return `ExtendedResult<T, Error>` from `Esox.SharpAndRusty`.
 | `ValidationFailed` | Returned resource failed sync or async validation and was retired. | N/A (return path) |
 | `InvalidLease` | Lease is invalid, already returned, or belongs to a different pool. | N/A (return path) |
 | `WarmupInProgress` | Another `WarmUpAsync` / `WarmUpToPercentageAsync` call is already running. | N/A (warm-up path) |
+| `EvictionFailure` | Custom eviction predicate threw an exception; the affected resource was conservatively retired without tripping the factory circuit breaker. | **No** (returned immediately) |
 
 Only **cancellation** throws an exception (`OperationCanceledException`), following standard .NET cooperative cancellation semantics.
 

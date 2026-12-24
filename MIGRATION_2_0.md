@@ -46,6 +46,7 @@ Pool disposal (`Dispose()` and `DisposeAsync()`) now uses an explicit atomic lif
 - New acquisitions, warm-ups, and factory creations fail immediately with `PoolErrorKind.Disposed` once shutdown begins.
 - Pending `GetObjectAsync()` waiters are woken immediately with `PoolErrorKind.Disposed`.
 - Actively leased objects are **not** disposed while in use; instead, they are retired when their leases are returned (without being reintroduced into the pool).
+- **Deterministic disposal required (no finalizer):** `PoolModel<T>` does not define a finalizer. Garbage collection of an abandoned lease will never return or dispose its underlying resource or release its `MaxActiveObjects` slot. Always dispose leases deterministically with `using` or `await using`, and never retain an unwrapped resource past the lease lifetime.
 
 ### 1.8 Warm-Up Failure, Overlap, and Status Semantics
 

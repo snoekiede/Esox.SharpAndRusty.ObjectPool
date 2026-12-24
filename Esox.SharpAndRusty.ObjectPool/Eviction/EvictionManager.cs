@@ -94,46 +94,129 @@ public class EvictionManager<T> : IDisposable where T : notnull
     }
 
     /// <summary>
-    /// Checks if an object should be evicted
+    /// Checks if an object should be evicted.
+    /// If a user-provided <see cref="EvictionConfiguration.CustomEvictionPredicate"/> throws a non-fatal
+    /// exception, logs the error and conservatively returns <c>true</c> so the resource can be retired.
     /// </summary>
     public bool ShouldEvict(T obj)
     {
-        if (_configuration.Policy == EvictionPolicy.None) return false;
+        return TryEvaluateEviction(obj, out var evaluation) && evaluation.Decision != EvictionDecision.Keep;
+    }
 
-        if (!_metadata.TryGetValue(obj, out var metadata))
+    internal enum EvictionDecision
+    {
+        Keep,
+        Evict,
+        PredicateFailed
+    }
+
+    internal readonly struct EvictionEvaluation
+    {
+        public EvictionDecision Decision { get; init; }
+        public bool TtlExpired { get; init; }
+        public bool IdleExpired { get; init; }
+        public bool CustomEviction { get; init; }
+        public int ObservedAccessCount { get; init; }
+        public DateTime? ObservedLastReturnedAt { get; init; }
+        public Exception? Exception { get; init; }
+    }
+
+    /// <summary>
+    /// Evaluates eviction eligibility once for <paramref name="obj"/>, capturing reason flags and
+    /// metadata snapshot for concurrency validation. Non-fatal exceptions from
+    /// <see cref="EvictionConfiguration.CustomEvictionPredicate"/> are caught, logged, and classified
+    /// as <see cref="EvictionDecision.PredicateFailed"/> for conservative retirement.
+    /// </summary>
+    internal bool TryEvaluateEviction(T obj, out EvictionEvaluation evaluation)
+    {
+        if (_configuration.Policy == EvictionPolicy.None || !_metadata.TryGetValue(obj, out var metadata))
         {
+            evaluation = default;
             return false;
         }
 
-        return ShouldEvictInternal(obj, metadata);
-    }
+        var observedAccessCount = metadata.AccessCount;
+        var observedLastReturnedAt = metadata.LastReturnedAt;
 
-    private bool ShouldEvictInternal(T obj, ObjectMetadata metadata)
-    {
-        // Custom predicate takes precedence
-        if (_configuration.CustomEvictionPredicate != null)
+        bool ttlExpired = _configuration.Policy is EvictionPolicy.TimeToLive or EvictionPolicy.Combined
+                          && metadata.Age >= _configuration.TimeToLive;
+        bool idleExpired = _configuration.Policy is EvictionPolicy.IdleTimeout or EvictionPolicy.Combined
+                           && metadata.IdleTime >= _configuration.IdleTimeout;
+        bool customEviction = false;
+
+        if (_configuration.CustomEvictionPredicate is not null)
         {
-            if (_configuration.CustomEvictionPredicate(obj, metadata))
+            try
             {
+                customEviction = _configuration.CustomEvictionPredicate(obj, metadata);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _logger?.LogError(ex, "Custom eviction predicate threw while evaluating resource; conservatively retiring resource.");
+                evaluation = new EvictionEvaluation
+                {
+                    Decision = EvictionDecision.PredicateFailed,
+                    TtlExpired = ttlExpired,
+                    IdleExpired = idleExpired,
+                    CustomEviction = true,
+                    ObservedAccessCount = observedAccessCount,
+                    ObservedLastReturnedAt = observedLastReturnedAt,
+                    Exception = ex
+                };
                 return true;
             }
         }
 
-        switch (_configuration.Policy)
+        var shouldEvict = ttlExpired || idleExpired || customEviction;
+        evaluation = new EvictionEvaluation
         {
-            case EvictionPolicy.TimeToLive:
-                return metadata.Age >= _configuration.TimeToLive;
+            Decision = shouldEvict ? EvictionDecision.Evict : EvictionDecision.Keep,
+            TtlExpired = ttlExpired,
+            IdleExpired = idleExpired,
+            CustomEviction = customEviction,
+            ObservedAccessCount = observedAccessCount,
+            ObservedLastReturnedAt = observedLastReturnedAt
+        };
+        return true;
+    }
 
-            case EvictionPolicy.IdleTimeout:
-                return metadata.IdleTime >= _configuration.IdleTimeout;
-
-            case EvictionPolicy.Combined:
-                return metadata.Age >= _configuration.TimeToLive ||
-                       metadata.IdleTime >= _configuration.IdleTimeout;
-
-            default:
-                return false;
+    /// <summary>
+    /// Confirms a Phase 1 <see cref="EvictionEvaluation"/> without re-invoking the user predicate
+    /// when the object's metadata has not changed since candidate discovery; re-evaluates only if
+    /// the object was concurrently acquired and returned in the interim.
+    /// </summary>
+    internal EvictionEvaluation TryConfirmOrReevaluateEviction(T obj, EvictionEvaluation initialEvaluation)
+    {
+        if (!_metadata.TryGetValue(obj, out var metadata))
+        {
+            return new EvictionEvaluation { Decision = EvictionDecision.Keep };
         }
+
+        // Fast path: object was not concurrently acquired/returned since Phase 1 -> avoid redundant predicate call.
+        if (metadata.AccessCount == initialEvaluation.ObservedAccessCount &&
+            metadata.LastReturnedAt == initialEvaluation.ObservedLastReturnedAt)
+        {
+            return initialEvaluation;
+        }
+
+        // Object was concurrently used and returned since Phase 1 -> re-evaluate against fresh metadata.
+        return TryEvaluateEviction(obj, out var freshEvaluation)
+            ? freshEvaluation
+            : new EvictionEvaluation { Decision = EvictionDecision.Keep };
+    }
+
+    /// <summary>
+    /// Commits eviction statistics and untracks <paramref name="obj"/> using an already-computed
+    /// <see cref="EvictionEvaluation"/> without re-invoking user predicates.
+    /// </summary>
+    internal void CommitEviction(T obj, EvictionEvaluation evaluation)
+    {
+        if (evaluation.TtlExpired) _statistics.TtlEvictions++;
+        if (evaluation.IdleExpired) _statistics.IdleEvictions++;
+        if (evaluation.CustomEviction) _statistics.CustomEvictions++;
+
+        _metadata.TryRemove(obj, out _);
+        _statistics.TotalEvictions++;
     }
 
     /// <summary>
@@ -172,78 +255,57 @@ public class EvictionManager<T> : IDisposable where T : notnull
         var stopwatch = Stopwatch.StartNew();
         var evictedCount = 0;
 
-        foreach (var obj in objects)
+        try
         {
-            if (evictedCount >= _configuration.MaxEvictionsPerRun)
+            foreach (var obj in objects)
             {
-                break;
-            }
-
-            if (!_metadata.TryGetValue(obj, out var metadata))
-            {
-                continue;
-            }
-
-            if (!ShouldEvictInternal(obj, metadata))
-            {
-                continue;
-            }
-
-            // Atomically transfer ownership from the pool before disposing or untracking.
-            if (!tryRemoveFunc(obj))
-            {
-                continue;
-            }
-
-            // Determine eviction reason for statistics
-            bool ttlExpired = metadata.Age >= _configuration.TimeToLive;
-            bool idleExpired = metadata.IdleTime >= _configuration.IdleTimeout;
-            bool customEviction = _configuration.CustomEvictionPredicate?.Invoke(obj, metadata) ?? false;
-
-            if (ttlExpired) _statistics.TtlEvictions++;
-            if (idleExpired) _statistics.IdleEvictions++;
-            if (customEviction) _statistics.CustomEvictions++;
-
-            _logger?.LogDebug(
-                "Evicting object: Age={Age}, Idle={Idle}, AccessCount={Count}, TTL={TTL}, Idle={IdleExpired}, Custom={Custom}",
-                metadata.Age,
-                metadata.IdleTime,
-                metadata.AccessCount,
-                ttlExpired,
-                idleExpired,
-                customEviction);
-
-            // Dispose only after ownership has been successfully claimed (unless caller already retired it)
-            if (disposeInManager && _configuration.DisposeEvictedObjects && obj is IDisposable disposable)
-            {
-                try
+                if (evictedCount >= _configuration.MaxEvictionsPerRun)
                 {
-                    disposable.Dispose();
+                    break;
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
+
+                if (!TryEvaluateEviction(obj, out var evaluation) || evaluation.Decision == EvictionDecision.Keep)
                 {
-                    _logger?.LogError(ex, "Error disposing evicted object");
+                    continue;
                 }
+
+                // Atomically transfer ownership from the pool before disposing or untracking.
+                if (!tryRemoveFunc(obj))
+                {
+                    continue;
+                }
+
+                if (_logger is not null && _logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug(
+                        "Evicting object: TTL={TTL}, Idle={IdleExpired}, Custom={Custom}, PredicateFailed={PredicateFailed}",
+                        evaluation.TtlExpired,
+                        evaluation.IdleExpired,
+                        evaluation.CustomEviction,
+                        evaluation.Decision == EvictionDecision.PredicateFailed);
+                }
+
+                // Dispose only after ownership has been successfully claimed (unless caller already retired it)
+                if (disposeInManager && _configuration.DisposeEvictedObjects && obj is IDisposable disposable)
+                {
+                    try
+                    {
+                        disposable.Dispose();
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        _logger?.LogError(ex, "Error disposing evicted object");
+                    }
+                }
+
+                CommitEviction(obj, evaluation);
+                evictedCount++;
             }
-
-            // Untrack
-            _metadata.TryRemove(obj, out _);
-
-            evictedCount++;
-            _statistics.TotalEvictions++;
         }
-
-        stopwatch.Stop();
-        _statistics.LastEvictionRun = DateTime.UtcNow;
-        _statistics.LastEvictionDuration = stopwatch.Elapsed;
-        _statistics.EvictionRuns++;
-
-        if (evictedCount > 0)
+        finally
         {
-            _logger?.LogInformation(
-                "Eviction run completed: {Count} objects evicted in {Duration}ms",
-                evictedCount,
-                stopwatch.ElapsedMilliseconds);
+            stopwatch.Stop();
+            RecordEvictionRun(evictedCount, stopwatch.Elapsed);
         }
 
         return evictedCount;
@@ -265,33 +327,12 @@ public class EvictionManager<T> : IDisposable where T : notnull
     /// </summary>
     internal bool TryConsumeEviction(T obj)
     {
-        if (_configuration.Policy == EvictionPolicy.None)
+        if (!TryEvaluateEviction(obj, out var evaluation) || evaluation.Decision == EvictionDecision.Keep)
         {
             return false;
         }
 
-        if (!_metadata.TryGetValue(obj, out var metadata))
-        {
-            return false;
-        }
-
-        bool ttlExpired = _configuration.Policy is EvictionPolicy.TimeToLive or EvictionPolicy.Combined
-                          && metadata.Age >= _configuration.TimeToLive;
-        bool idleExpired = _configuration.Policy is EvictionPolicy.IdleTimeout or EvictionPolicy.Combined
-                           && metadata.IdleTime >= _configuration.IdleTimeout;
-        bool customEviction = _configuration.CustomEvictionPredicate?.Invoke(obj, metadata) ?? false;
-
-        if (!ttlExpired && !idleExpired && !customEviction)
-        {
-            return false;
-        }
-
-        if (ttlExpired) _statistics.TtlEvictions++;
-        if (idleExpired) _statistics.IdleEvictions++;
-        if (customEviction) _statistics.CustomEvictions++;
-
-        _metadata.TryRemove(obj, out _);
-        _statistics.TotalEvictions++;
+        CommitEviction(obj, evaluation);
         return true;
     }
 
