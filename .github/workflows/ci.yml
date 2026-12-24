@@ -2,37 +2,106 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - version2_0
+      - develop
+      - 'release/**'
   pull_request:
+    branches:
+      - main
+      - version2_0
+      - develop
+      - 'release/**'
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-test-pack:
-    runs-on: ubuntu-latest
+    name: Build, Test & Pack (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET SDKs
+      - name: Setup .NET 8, 9, 10, 11 SDKs
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
-            8.x
-            9.x
-            10.x
-            11.x
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
 
-      - name: Restore
+      - name: Restore solution
         run: dotnet restore Esox.SharpAndRusty.ObjectPool.slnx
 
-      - name: Build
+      - name: Build solution (Release)
         run: dotnet build Esox.SharpAndRusty.ObjectPool.slnx --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test Esox.SharpAndRusty.ObjectPool.Tests/Esox.SharpAndRusty.ObjectPool.Tests.csproj --configuration Release --no-build --no-restore
+      - name: Run tests across all target frameworks with coverage (Release)
+        run: >
+          dotnet test Esox.SharpAndRusty.ObjectPool.Tests/Esox.SharpAndRusty.ObjectPool.Tests.csproj
+          --configuration Release
+          --no-build
+          --no-restore
+          --logger "trx;LogFilePrefix=test-results"
+          --collect:"XPlat Code Coverage"
+          --blame-hang-timeout 2m
+          --results-directory TestResults
 
-      - name: Pack
-        run: dotnet pack Esox.SharpAndRusty.ObjectPool/Esox.SharpAndRusty.ObjectPool.csproj --configuration Release --no-build --no-restore --output artifacts
+      - name: Verify Benchmark project compiles (Release)
+        run: >
+          dotnet build Esox.SharpAndRusty.ObjectPool.Benchmarks/Esox.SharpAndRusty.ObjectPool.Benchmarks.csproj
+          --configuration Release
+          --no-restore
+
+      - name: Validate NuGet package creation (no publish)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          dotnet pack Esox.SharpAndRusty.ObjectPool/Esox.SharpAndRusty.ObjectPool.csproj \
+            --configuration Release \
+            --no-build \
+            --no-restore \
+            --output artifacts/nupkg
+          ls -lh artifacts/nupkg/*.nupkg
+          unzip -l artifacts/nupkg/*.nupkg | grep -E "lib/net(8|9|10|11)\.0/|README\.md|CHANGELOG\.md"
+
+      - name: Upload test results and code coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-and-coverage-${{ matrix.os }}
+          path: TestResults/**
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload failed-test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-diagnostics-${{ matrix.os }}
+          path: |
+            TestResults/**/*.dmp
+            TestResults/**/*.xml
+            TestResults/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload NuGet package artifact (validation only)
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package-validation
+          path: artifacts/nupkg/*.nupkg
+          retention-days: 7

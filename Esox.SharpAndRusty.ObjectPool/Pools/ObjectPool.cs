@@ -378,9 +378,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Returns an object from the pool. If no objects are available, an exception is thrown.
+    /// Retrieves an object from the pool, returning a failure <see cref="ExtendedResult{T, TError}"/>
+    /// tagged with <see cref="PoolErrorKind"/> if the pool is empty, at active capacity, or disposed.
     /// </summary>
-    /// <returns>A PoolModel object</returns>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> containing the leased <see cref="PoolModel{T}"/> or an <see cref="Error"/>.</returns>
     public virtual ExtendedResult<PoolModel<T>,Error> GetObject()
     {
         if (IsShuttingDownOrDisposed)
@@ -466,9 +467,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     
 
     /// <summary>
-    /// Returns an object to the pool. If the object is not in the pool, an exception is thrown.
+    /// Synchronously returns a leased object to the pool, returning a failure <see cref="ExtendedResult{T, TError}"/>
+    /// tagged with <see cref="PoolErrorKind"/> if the lease is invalid, fails validation, or exceeds <see cref="PoolConfiguration{T}.MaxPoolSize"/>.
     /// </summary>
-    /// <param name="obj">The object to be returned</param>
+    /// <param name="obj">The leased <see cref="PoolModel{T}"/> to return.</param>
     public virtual ExtendedResult<Unit,Error> ReturnObject(PoolModel<T> obj)
     {
         if (!obj.TryClaimForReturn(this, out var unwrapped, out var leaseId) ||

@@ -357,9 +357,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
     }
 
     /// <summary>
-    /// Returns an object from the pool. If no objects are available, an exception is thrown.
+    /// Retrieves an available object from the pool or creates one via the configured factory.
+    /// Returns a failure <see cref="ExtendedResult{T, TError}"/> tagged with <see cref="PoolErrorKind"/>
+    /// if capacity is reached, the circuit breaker is open, factory creation fails, a duplicate reference is returned, or the pool is disposed.
     /// </summary>
-    /// <returns>A Result wrapping the pooled object</returns>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> containing the leased <see cref="PoolModel{T}"/> or an <see cref="Error"/>.</returns>
     public override ExtendedResult<PoolModel<T>, Error> GetObject()
     {
         if (IsShuttingDownOrDisposed)

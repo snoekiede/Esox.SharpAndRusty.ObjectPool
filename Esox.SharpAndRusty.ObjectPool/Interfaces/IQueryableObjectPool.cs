@@ -10,18 +10,20 @@ namespace Esox.SharpAndRusty.ObjectPool.Interfaces;
 public interface IQueryableObjectPool<T> : IObjectPool<T>
 {
     /// <summary>
-    /// Returns an object from the pool. If no objects are available, an exception is thrown.
+    /// Retrieves an object from the pool that satisfies <paramref name="query"/>.
+    /// Returns a failure <see cref="ExtendedResult{T, TError}"/> tagged with <see cref="PoolErrorKind"/>
+    /// if no matching object is available, capacity is reached, or the pool is disposed.
     /// </summary>
-    /// <param name="query">The query to be performed</param>
-    /// <returns>an object from the pool</returns>
+    /// <param name="query">The predicate used to select a matching object.</param>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> containing the leased <see cref="PoolModel{T}"/> or an <see cref="Error"/>.</returns>
     public ExtendedResult<PoolModel<T>, Error> GetObject(Func<T, bool> query);
 
     /// <summary>
-    /// Try to get an object from the pool that matches the query without throwing an exception
+    /// Attempts to retrieve an object from the pool that satisfies <paramref name="query"/>.
     /// </summary>
-    /// <param name="query">The query to be performed</param>
-    /// <param name="poolModel">The pool model if successful</param>
-    /// <returns>True if a matching object was retrieved, false otherwise</returns>
+    /// <param name="query">The predicate used to select a matching object.</param>
+    /// <param name="poolModel">The leased <see cref="PoolModel{T}"/> if successful; otherwise <c>null</c>.</param>
+    /// <returns>An <see cref="ExtendedResult{T, TError}"/> indicating success or a failure tagged with <see cref="PoolErrorKind"/>.</returns>
     public ExtendedResult<Unit,Error> TryGetObject(Func<T, bool> query, out PoolModel<T>? poolModel);
 }
 
