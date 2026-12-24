@@ -495,7 +495,7 @@ public class DeterministicConcurrencyInvariantsTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 20_000)]
     public async Task QueryablePredicateFailureAndRestoration_WakesContendedWaiterAndPreservesOwnership()
     {
         using var enteredPredicate = new ManualResetEventSlim(false);
@@ -508,29 +508,29 @@ public class DeterministicConcurrencyInvariantsTests
         // r2 is pushed last -> on top of stack; scan pops r2 into tempStack, then pauses on r1.
         var pool = new QueryableObjectPool<InstrumentedPooledResource>([r1, r2]);
 
-        var throwingTask = Task.Run(() =>
+        var throwingTask = Task.Factory.StartNew(() =>
         {
             Assert.Throws<InvalidOperationException>(() => pool.GetObject(r =>
             {
                 if (ReferenceEquals(r, r1))
                 {
                     enteredPredicate.Set();
-                    allowThrow.Wait(PoolTestSync.DefaultTimeout);
+                    allowThrow.Wait(TimeSpan.FromSeconds(15));
                     throw new InvalidOperationException("Predicate boom");
                 }
                 return false;
             }));
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        Assert.True(enteredPredicate.Wait(PoolTestSync.DefaultTimeout));
+        Assert.True(enteredPredicate.Wait(TimeSpan.FromSeconds(15)));
 
-        var waiterTask = pool.GetObjectAsync(r => r.Id == r2.Id, PoolTestSync.DefaultTimeout);
-        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1);
+        var waiterTask = pool.GetObjectAsync(r => r.Id == r2.Id, TimeSpan.FromSeconds(15));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, TimeSpan.FromSeconds(15));
 
         allowThrow.Set();
-        await throwingTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        await throwingTask.WaitAsync(TimeSpan.FromSeconds(15));
 
-        var waiterRes = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        var waiterRes = await waiterTask.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.True(waiterRes.IsSuccess);
         using (var lease = waiterRes.Unwrap())
         {

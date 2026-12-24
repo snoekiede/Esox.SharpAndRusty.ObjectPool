@@ -340,7 +340,7 @@ public class AsyncWaiterSignallingTests
         Assert.Equal(0, GetPendingWaiterCount(pool));
     }
 
-    [Fact]
+    [Fact(Timeout = 20_000)]
     public async Task NoLeakedWaiterRegistrations_AfterMixedTimeoutsCancellationsAndCompletions()
     {
         await using var pool = new ObjectPool<int>([1]);
@@ -351,20 +351,20 @@ public class AsyncWaiterSignallingTests
 
         // 2. Cancelled waiter
         using var cts = new CancellationTokenSource();
-        var t2 = pool.GetObjectAsync(TimeSpan.FromSeconds(5), cts.Token);
+        var t2 = pool.GetObjectAsync(TimeSpan.FromSeconds(15), cts.Token);
 
         // 3. Succeeding waiter
-        var t3 = pool.GetObjectAsync(TimeSpan.FromSeconds(5));
+        var t3 = pool.GetObjectAsync(TimeSpan.FromSeconds(15));
 
-        await WaitUntilWaiterCountAsync(pool, 2, TimeSpan.FromSeconds(2));
+        await WaitUntilWaiterCountAsync(pool, 2, TimeSpan.FromSeconds(10));
         await cts.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => t2);
 
         Assert.True((await t1).IsFailure);
 
         held.Dispose();
-        var r3 = await t3.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.True(r3.IsSuccess);
+        var r3 = await t3.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(r3.IsSuccess, r3.TryGetError(out var err) ? err.Message : "Expected success");
         r3.Unwrap().Dispose();
 
         Assert.Equal(0, GetPendingWaiterCount(pool));

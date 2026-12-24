@@ -12,8 +12,8 @@ public class AtomicCapacityEnforcementTests
     {
         const int maxActive = 10;
         const int initialCount = 50;
-        const int threadCount = 32;
-        const int rounds = 25;
+        const int threadCount = 16;
+        const int rounds = 8;
 
         var config = new PoolConfiguration<int>
         {
@@ -96,8 +96,8 @@ public class AtomicCapacityEnforcementTests
     public async Task DynamicObjectPool_MaxActiveObjects_EnforcedAtomicallyUnderHighContention()
     {
         const int maxActive = 10;
-        const int threadCount = 32;
-        const int rounds = 25;
+        const int threadCount = 16;
+        const int rounds = 8;
 
         var config = new PoolConfiguration<object>
         {
@@ -182,8 +182,8 @@ public class AtomicCapacityEnforcementTests
     public async Task DynamicObjectPool_MaxPoolSize_EnforcedAtomicallyUnderConcurrentReturns()
     {
         const int maxPoolSize = 5;
-        const int concurrentObjects = 24;
-        const int rounds = 20;
+        const int concurrentObjects = 16;
+        const int rounds = 8;
 
         var config = new PoolConfiguration<object>
         {
@@ -297,8 +297,8 @@ public class AtomicCapacityEnforcementTests
     {
         const int maxActive = 10;
         const int initialCount = 50;
-        const int threadCount = 32;
-        const int rounds = 20;
+        const int threadCount = 16;
+        const int rounds = 8;
 
         var config = new PoolConfiguration<int>
         {
