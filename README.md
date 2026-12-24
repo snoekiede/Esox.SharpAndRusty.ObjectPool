@@ -590,7 +590,20 @@ services.AddObjectPool<MyResource>(builder => builder
 
 ## Benchmarks
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the BenchmarkDotNet methodology, smoke and comprehensive execution commands, measured results comparing Esox pools with `Microsoft.Extensions.ObjectPool`, and identified bottlenecks.
+Measured on `.NET 10.0.16` (Intel Core Ultra 7 255H, 16 cores, Windows 11, Release `Job.Default` comprehensive run):
+
+| Scenario | Mean | Op/s | Allocated |
+|---|---:|---:|---:|
+| `ObjectPool<T>` sync acquire/return (`PoolSize = 1..4096`) | 119–142 ns | 7.0–8.4M | 128 B |
+| `DynamicObjectPool<T>` sync acquire/return (`PoolSize = 1..4096`) | 122–146 ns | 6.8–8.2M | 128 B |
+| `ObjectPool<T>` async immediate + `await using` | 168.8 ns | 5.92M | 200 B |
+| `ObjectPool<T>` concurrent acquire/return (8–64 threads, aggregate) | — | 1.78–2.14M pairs/s | 128 B/pair |
+| `DynamicObjectPool<T>` circuit breaker open fast-fail (async) | 101.7 ns | 9.83M | 168 B |
+| `Microsoft.Extensions.ObjectPool` baseline (`PoolSize = 256`, no ownership/limits) | 12.5 ns | 80.3M | 0 B |
+
+**Guidance:** Use `Esox.SharpAndRusty.ObjectPool` for expensive, stateful, or capacity-bounded resources (DB connections, HTTP/gRPC clients, handles) where ~120–170 ns lease overhead is negligible relative to I/O and strong ownership, `MaxActiveObjects`, async waiting, eviction, and circuit breaking matter. For tiny, cheap-to-allocate objects (e.g., `StringBuilder` or small buffers) in >10M ops/s inner loops, prefer `Microsoft.Extensions.ObjectPool` or direct allocation.
+
+See [BENCHMARKS.md](BENCHMARKS.md) for all 79 comprehensive results, methodology, semantic comparison, and optimization recommendations.
 
 ---
 
