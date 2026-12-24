@@ -49,7 +49,7 @@ public class BasicTests
     }
 
     [Fact]
-    public void TestMultithreaded()
+    public async Task TestMultithreaded()
     {
         var initialObjects = new List<int> { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
         var objectPool = new ObjectPool<int>(initialObjects);
@@ -64,7 +64,7 @@ public class BasicTests
                 Assert.True(value > 0);
             }));
         }
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
         var afterusingCount = objectPool.AvailableObjectCount;
         Assert.Equal(11, afterusingCount);
     }

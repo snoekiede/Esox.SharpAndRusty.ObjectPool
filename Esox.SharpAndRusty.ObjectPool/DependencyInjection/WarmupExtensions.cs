@@ -151,21 +151,36 @@ internal class PoolWarmupHostedService<T>(
         {
             logger?.LogInformation("Starting pool warm-up for {PoolType}", typeof(T).Name);
 
+            Types.ExtendedResult<Types.Unit, Types.Error>? result = null;
             if (targetSize.HasValue)
             {
-                await warmer.WarmUpAsync(targetSize.Value, cancellationToken).ConfigureAwait(false);
+                result = await warmer.WarmUpAsync(targetSize.Value, cancellationToken).ConfigureAwait(false);
             }
             else if (targetPercentage.HasValue)
             {
-                await warmer.WarmUpToPercentageAsync(targetPercentage.Value, cancellationToken).ConfigureAwait(false);
+                result = await warmer.WarmUpToPercentageAsync(targetPercentage.Value, cancellationToken).ConfigureAwait(false);
             }
 
             var status = warmer.GetWarmupStatus();
-            logger?.LogInformation(
-                "Pool warm-up completed for {PoolType}: {Created} objects in {Duration}ms",
-                typeof(T).Name,
-                status.ObjectsCreated,
-                status.WarmupDuration.TotalMilliseconds);
+            if (result is { IsFailure: true })
+            {
+                var errorMessage = result.TryGetError(out var err) ? err.Message : "Unknown warm-up error";
+                logger?.LogWarning(
+                    "Pool warm-up did not succeed for {PoolType} (State: {State}, Created: {Created}): {Error}",
+                    typeof(T).Name,
+                    status.State,
+                    status.ObjectsCreated,
+                    errorMessage);
+            }
+            else
+            {
+                logger?.LogInformation(
+                    "Pool warm-up completed for {PoolType} (State: {State}): {Created} objects in {Duration}ms",
+                    typeof(T).Name,
+                    status.State,
+                    status.ObjectsCreated,
+                    status.WarmupDuration.TotalMilliseconds);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

@@ -1,4 +1,6 @@
-﻿namespace Esox.SharpAndRusty.ObjectPool.Scoping;
+﻿using System.Collections.Concurrent;
+
+namespace Esox.SharpAndRusty.ObjectPool.Scoping;
 
 /// <summary>
 /// Represents a scope identifier for scoped object pools
@@ -270,9 +272,9 @@ public class ScopedPoolStatistics
     public long TotalObjects { get; set; }
 
     /// <summary>
-    /// Scope access counts
+    /// Scope access counts (thread-safe).
     /// </summary>
-    public Dictionary<string, long> ScopeAccessCounts { get; } = new();
+    public ConcurrentDictionary<string, long> ScopeAccessCounts { get; } = new();
 }
 
 /// <summary>

@@ -81,4 +81,4 @@ Additional Resources
 -	DEPLOYMENT.md
 •	LICENSE
 ---
-Thank you for contributing to EsoxSolutions.ObjectPool!
+Thank you for contributing to Esox.SharpAndRusty.ObjectPool!

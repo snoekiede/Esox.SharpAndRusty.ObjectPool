@@ -128,7 +128,7 @@ public class ObjectPoolBuilder<T> where T : class
     /// Adds OpenTelemetry metrics for this pool.
     /// Requires the builder to have been obtained from <c>AddDynamicObjectPool</c>.
     /// </summary>
-    /// <param name="meterName">Optional meter name (default: "EsoxSolutions.ObjectPool").</param>
+    /// <param name="meterName">Optional meter name (default: "Esox.SharpAndRusty.ObjectPool").</param>
     /// <param name="poolName">Optional pool name tag.</param>
     public ObjectPoolBuilder<T> WithTelemetry(string? meterName = null, string? poolName = null)
     {

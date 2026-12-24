@@ -6,6 +6,36 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [2.0.0] — 2026-12-24
+
+See [MIGRATION_2_0.md](MIGRATION_2_0.md) for upgrade guidance and breaking changes.
+
+### Added
+- **`.NET 11` support:** Multi-targets `net8.0`, `net9.0`, `net10.0`, and `net11.0`.
+- **`IAsyncDisposable` on `PoolModel<T>`:** Enables idiomatic `await using var lease = (await pool.GetObjectAsync()).Unwrap();` delegating to `IObjectPool<T>.ReturnObjectAsync`, with a zero-allocation synchronous fast path and atomic single-return coordination across `Dispose()`, `DisposeAsync()`, `ReturnObject()`, and `ReturnObjectAsync()`.
+- **Strongly typed `PoolErrorKind`:** Added `PoolErrorKind` (`Exhausted`, `CapacityReached`, `FactoryFailure`, `ValidationFailed`, `CircuitBreakerOpen`, `Disposed`, `Timeout`, `InvalidLease`, `DuplicateResource`, `WarmupInProgress`, `EvictionFailure`) and `PoolErrorExtensions` (`GetPoolErrorKind`, `TryGetPoolErrorKind`, `IsRetryableInAsyncWait`).
+- **Explicit lease ownership & reference-identity tracking:** Unique per-acquisition lease IDs and consolidated pool-wide reference ownership tracking (`_ownedReferences` with `ReferenceEqualityComparer<T>`) preventing double-return, stale-lease interference, and duplicate reference aliasing.
+- **Explicit pool shutdown lifecycle (`PoolLifecycleState`):** Atomic `Running → Disposing → Disposed` state transitions, concurrent `Dispose()` / `DisposeAsync()` coordination, immediate wakeup of pending async waiters with `PoolErrorKind.Disposed`, and deferred retirement for outstanding leases. `PoolModel<T>` intentionally omits a finalizer so garbage collection cannot break resource exclusivity or execute callbacks on the finalizer thread.
+- **Centralized `ObjectRetirement` pipeline:** Unified sync/async retirement handling validation failure, `MaxPoolSize` overflow, eviction, and shutdown with lifecycle hooks and exactly-once disposal.
+- **`WarmupState` & thread-safe `WarmupStatus` snapshots:** Added `NotStarted`, `InProgress`, `Completed`, `PartiallyCompleted`, `Failed`, and `Cancelled` states with concurrent error collection and overlap rejection (`PoolErrorKind.WarmupInProgress`).
+- **Expanded BenchmarkDotNet suite & `BENCHMARKS.md`:** Added smoke (`--smoke`) and comprehensive (`--comprehensive`) configurations, `MemoryDiagnoser`, `ThreadingDiagnoser`, parameterized pool sizes (`1..4096`) and concurrency levels (`1..64`), and bottleneck analysis.
+- **Deterministic concurrency & ownership test suite:** Added deterministic interleaving tests and reusable `InstrumentedPooledResource` fixtures covering lifecycle, ownership, waiter signalling, warm-up, eviction exception safety, post-notification cancellation, and async lease disposal (400+ tests across `net8.0`, `net9.0`, `net10.0`, and `net11.0`).
+
+### Changed
+- **Atomic capacity enforcement:** Replaced check-then-act `MaxActiveObjects` and `MaxPoolSize` checks with lock-free `Interlocked.CompareExchange` capacity reservation and rollback on every unsuccessful path.
+- **Async waiter signalling:** Replaced permit-accumulating `SemaphoreSlim` with `AsyncWaiterQueue` and interest-based signalling (`ResourceAvailable`, `CapacityAvailable`, `ScanRestored`), preventing stale permit spin loops and lost wakeups.
+- **Fast-fail non-retryable errors in `GetObjectAsync`:** Only `Exhausted` and `CapacityReached` wait for availability; `CircuitBreakerOpen`, `FactoryFailure`, `Disposed`, and `DuplicateResource` return immediately.
+- **Deduplicated `QueryableObjectPool<T>`:** Refactored `QueryableObjectPool<T>` to derive directly from `ObjectPool<T>`, eliminating duplicated acquisition, return, validation, metrics, health check, async waiting, and disposal logic.
+- **Hardened warm-up:** Registers reference ownership, lifecycle hooks, and eviction metadata before publishing warmed-up objects; retires unused objects on cancellation, failure, or shutdown.
+
+### Fixed
+- **`DynamicObjectPool<T>.ReturnObject` / `ReturnObjectAsync`:** Changed from method hiding (`new`) to `virtual` / `override` so `using`, `await using`, and `IObjectPool<T>` dispatch invoke dynamic lifecycle hooks, validation, and eviction tracking.
+- **Eviction ownership transfer & accurate `EvictionReason` propagation:** `EvictionManager<T>` claims objects atomically before disposing, adds `EvictionReason.CustomPredicateFailed`, and propagates the final confirmed `EvictionReason` (`CustomPredicateFailed > TimeToLive > IdleTimeout > CustomPredicate`) to `OnEvict` callbacks across acquisition-time, background, and manual eviction scans.
+- **Disposal on validation failure:** Invalid objects are now retired and disposed instead of being silently dropped.
+- **Stale lease return:** Explicit return followed by disposal after reacquisition can no longer return or affect another consumer's active lease.
+
+---
+
 ## [1.0.2] — 2026
 
 ### Added

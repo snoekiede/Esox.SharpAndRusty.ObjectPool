@@ -17,7 +17,7 @@ public static class TelemetryExtensions
         /// Adds OpenTelemetry metrics for the specified object pool
         /// </summary>
         /// <typeparam name="T">The type of object in the pool</typeparam>
-        /// <param name="meterName">Optional meter name (default: "EsoxSolutions.ObjectPool")</param>
+        /// <param name="meterName">Optional meter name (default: "Esox.SharpAndRusty.ObjectPool")</param>
         /// <param name="poolName">Optional pool name for tagging</param>
         /// <returns>The service collection for chaining</returns>
         /// <example>

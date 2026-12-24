@@ -1,5 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
+using Esox.SharpAndRusty.ObjectPool.Tests.Fixtures;
 using Esox.SharpAndRusty.ObjectPool.Tests.Models;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -236,7 +237,7 @@ public class QueryableObjectPoolExtendedTests
             await pool.GetObjectAsync(c => c.Make == "Ford", cancellationToken: cts2.Token));
     }
 
-    [Fact]
+    [Fact(Timeout = 20_000)]
     public async Task TestQueryableAsyncEventualSuccess()
     {
         // Arrange - Create a pool with two cars
@@ -245,42 +246,37 @@ public class QueryableObjectPoolExtendedTests
                 new("Ford", "Focus"),
                 new("Ford", "Mustang")
             };
-        var pool = new QueryableObjectPool<Car>(initialObjects);
+        using var pool = new QueryableObjectPool<Car>(initialObjects);
 
         // Get the first object
         var obj = pool.GetObject();
+        Assert.True(obj.IsSuccess);
 
-        // Start tasks to get objects (will wait)
-        var getTask = Task.Run(async () => await pool.GetObjectAsync(TimeSpan.FromSeconds(5)));
+        // Start getting the second object (available immediately)
+        var result1 = await pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        Assert.True(result1.IsSuccess, result1.TryGetError(out var err1) ? err1.Message : "Expected success");
 
-        // Allow the getTask to complete by returning the first object
-        await Task.Delay(100);
+        // Now the pool is empty, start a query waiter deterministically
+        var queryTask = pool.GetObjectAsync(c => c.Make == "Ford", TimeSpan.FromSeconds(10));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1);
+
+        // Return the first object so the waiting query can complete
         obj.Unwrap().Dispose();
-
-        // Wait for the first task to complete
-        var result1 = await getTask;
-
-        // Now the pool is empty again, start a task that uses a query
-        var queryTask = Task.Run(async () => await pool.GetObjectAsync(c => c.Make == "Ford", TimeSpan.FromSeconds(5)));
-
-        // Return the first result so the second task can complete
-        await Task.Delay(100);
-        result1.Unwrap().Dispose();
 
         // Get the result of the query task
         var result2 = await queryTask;
 
         // Assert
-        Assert.NotNull(result1);
-        Assert.NotNull(result2);
+        Assert.True(result2.IsSuccess, result2.TryGetError(out var err2) ? err2.Message : "Expected success");
         Assert.Equal("Ford", result2.Unwrap().Unwrap().Make);
 
         // Clean up
+        result1.Unwrap().Dispose();
         result2.Unwrap().Dispose();
     }
 
     [Fact]
-    public void TestMassiveParallelAccess()
+    public async Task TestMassiveParallelAccess()
     {
         // Arrange - Create a large pool
         var initialObjects = new List<Car>();
@@ -299,7 +295,7 @@ public class QueryableObjectPoolExtendedTests
         for (int i = 0; i < 500; i++)
         {
             int makeIndex = i % 10;
-            tasks.Add(Task.Run(() =>
+            tasks.Add(Task.Run(async () =>
             {
                 try
                 {
@@ -307,8 +303,8 @@ public class QueryableObjectPoolExtendedTests
                     if (pool.TryGetObject(c => c.Make == $"Make{makeIndex}", out var model).IsSuccess)
                     {
                         Interlocked.Increment(ref successCount);
-                        // Simulate work
-                        Thread.Sleep(5);
+                        // Yield asynchronously instead of blocking a ThreadPool worker with Thread.Sleep
+                        await Task.Yield();
                         model?.Dispose();
                     }
                     else
@@ -324,7 +320,7 @@ public class QueryableObjectPoolExtendedTests
         }
 
         // Wait for all tasks to complete
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
 
         // Assert
         Assert.Empty(exceptions); // No exceptions should be thrown
@@ -345,6 +341,7 @@ public class QueryableObjectPoolExtendedTests
     {
         // Arrange
         var loggerMock = new Mock<ILogger<QueryableObjectPool<Car>>>();
+        loggerMock.Setup(x => x.IsEnabled(It.IsAny<LogLevel>())).Returns(true);
         var initialObjects = Car.GetInitialCars();
 
         // Act
@@ -440,7 +437,7 @@ public class QueryableObjectPoolExtendedTests
     }
 
     [Fact]
-    public void TestRaceConditionInQueryOperation()
+    public async Task TestRaceConditionInQueryOperation()
     {
         // Arrange
         var initialObjects = new List<Car>();
@@ -469,10 +466,10 @@ public class QueryableObjectPoolExtendedTests
         }
 
         // Wait for all tasks to complete
-        Task.WaitAll([.. tasks.Select(t => t as Task)]);
+        var allResults = await Task.WhenAll(tasks);
 
         // Get results
-        var results = tasks.Select(t => t.Result).Where(r => r != null).ToList();
+        var results = allResults.Where(r => r != null).ToList();
 
         // Assert
         Assert.Equal(5, results.Count); // Only 5 Ford cars should be retrieved

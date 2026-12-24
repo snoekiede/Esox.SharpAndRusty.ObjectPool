@@ -33,7 +33,7 @@ public class DynamicPoolTests
     }
 
     [Fact]
-    public void TestMultithreaded()
+    public async Task TestMultithreaded()
     {
         var initialObjects = Car.GetInitialCars();
         var objectPool = new DynamicObjectPool<Car>(initialObjects);
@@ -49,29 +49,28 @@ public class DynamicPoolTests
                 Assert.True(!string.IsNullOrEmpty(value.Make));
             }));
         }
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
         var afterusingCount = objectPool.AvailableObjectCount;
         Assert.Equal(initialCount, afterusingCount);
     }
 
     [Fact]
-    public void TestObjectCreation()
+    public async Task TestObjectCreation()
     {
         var initialObject = Car.GetInitialCars().Take(2).ToList();
         var objectPool = new DynamicObjectPool<Car>(() => new Car("Ford", "NewCreated"), initialObject);
         var tasks = new List<Task>();
         for (int i = 0; i < 20; i++)
         {
-            tasks.Add(Task.Run(() =>
+            tasks.Add(Task.Run(async () =>
             {
                 using var model = objectPool.GetObject().Unwrap();
-                Thread.Sleep(100);
+                await Task.Delay(10);
                 var value = model.Unwrap();
                 Assert.True(!string.IsNullOrEmpty(value.Make));
             }));
         }
-        Task.WaitAll([.. tasks]);
-
+        await Task.WhenAll(tasks);
     }
 }
 

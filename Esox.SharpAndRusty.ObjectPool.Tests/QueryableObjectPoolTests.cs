@@ -42,7 +42,7 @@ public class QueryableObjectPoolTests
     }
 
     [Fact]
-    public void TestMultithreaded()
+    public async Task TestMultithreaded()
     {
         var initialObjects = new List<int> { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
         var objectPool = new ObjectPool<int>(initialObjects);
@@ -56,7 +56,7 @@ public class QueryableObjectPoolTests
                 var unused = objectPool.AvailableObjectCount;
             }));
         }
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
         var afterusingCount = objectPool.AvailableObjectCount;
         Assert.Equal(11, afterusingCount);
     }
@@ -78,7 +78,7 @@ public class QueryableObjectPoolTests
     }
 
     [Fact]
-    public void TestQueryMultiThreaded()
+    public async Task TestQueryMultiThreaded()
     {
         var initialObjects = Car.GetInitialCars();
         var objectPool = new QueryableObjectPool<Car>(initialObjects);
@@ -101,7 +101,7 @@ public class QueryableObjectPoolTests
 
             }));
         }
-        Task.WaitAll([.. tasks]);
+        await Task.WhenAll(tasks);
         var afterusingCount = objectPool.AvailableObjectCount;
         Assert.Equal(7, afterusingCount);
     }

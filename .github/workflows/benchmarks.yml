@@ -1,0 +1,62 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Benchmark configuration mode'
+        required: true
+        default: 'smoke'
+        type: choice
+        options:
+          - smoke
+          - comprehensive
+      filter:
+        description: 'BenchmarkDotNet filter pattern'
+        required: false
+        default: '*'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  run-benchmarks:
+    name: Run BenchmarkDotNet (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Build benchmarks (Release)
+        run: >
+          dotnet build Esox.SharpAndRusty.ObjectPool.Benchmarks/Esox.SharpAndRusty.ObjectPool.Benchmarks.csproj
+          --configuration Release
+
+      - name: Run benchmarks (${{ inputs.mode }})
+        run: >
+          dotnet run
+          --project Esox.SharpAndRusty.ObjectPool.Benchmarks/Esox.SharpAndRusty.ObjectPool.Benchmarks.csproj
+          --configuration Release
+          --no-build
+          -- --${{ inputs.mode }} --filter "${{ inputs.filter }}"
+
+      - name: Upload benchmark reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-reports-${{ inputs.mode }}
+          path: BenchmarkDotNet.Artifacts/results/**
+          if-no-files-found: warn
+          retention-days: 30

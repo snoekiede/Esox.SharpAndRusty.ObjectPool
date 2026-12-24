@@ -25,6 +25,7 @@ public class CircuitBreaker : IDisposable
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _logger = logger;
+        _statistics.ConfiguredOpenDuration = _configuration.OpenDuration;
 
         _logger?.LogInformation(
             "Circuit breaker initialized: FailureThreshold={Threshold}, OpenDuration={Duration}, SuccessThreshold={Success}",
@@ -134,10 +135,54 @@ public class CircuitBreaker : IDisposable
     }
 
     /// <summary>
+    /// Internal non-throwing execution path used by <see cref="Pools.DynamicObjectPool{T}"/>
+    /// to avoid exception allocation when the circuit breaker is open.
+    /// </summary>
+    internal bool TryExecuteInternal<T>(
+        Func<T> operation,
+        out T result,
+        out Exception? exception,
+        Func<T, bool>? shouldRecordSuccess = null)
+    {
+        if (!TryAcquirePermission())
+        {
+            lock (_stateLock)
+            {
+                _statistics.RejectedOperations++;
+            }
+
+            result = default!;
+            exception = null;
+            return false;
+        }
+
+        try
+        {
+            result = operation();
+            if (shouldRecordSuccess is null || shouldRecordSuccess(result))
+            {
+                RecordSuccess();
+            }
+            exception = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            RecordFailure(ex);
+            result = default!;
+            exception = ex;
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Checks if the circuit allows operations
     /// </summary>
     private bool TryAcquirePermission()
     {
+        Action<CircuitBreakerStatistics>? callback = null;
+        bool allowed;
+
         lock (_stateLock)
         {
             CleanupOldOperations();
@@ -145,7 +190,8 @@ public class CircuitBreaker : IDisposable
             switch (_statistics.State)
             {
                 case CircuitState.Closed:
-                    return true;
+                    allowed = true;
+                    break;
 
                 case CircuitState.Open:
                     // Check if we should transition to half-open
@@ -153,19 +199,28 @@ public class CircuitBreaker : IDisposable
                         _statistics.CircuitOpenedAt.HasValue &&
                         DateTime.UtcNow - _statistics.CircuitOpenedAt.Value >= _configuration.OpenDuration)
                     {
-                        TransitionToHalfOpen();
-                        return true;
+                        callback = TransitionToHalfOpenLocked();
+                        allowed = true;
                     }
-                    return false;
+                    else
+                    {
+                        allowed = false;
+                    }
+                    break;
 
                 case CircuitState.HalfOpen:
                     // Allow limited operations in half-open state
-                    return true;
+                    allowed = true;
+                    break;
 
                 default:
-                    return false;
+                    allowed = false;
+                    break;
             }
         }
+
+        callback?.Invoke(_statistics);
+        return allowed;
     }
 
     /// <summary>
@@ -173,6 +228,8 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     private void RecordSuccess()
     {
+        Action<CircuitBreakerStatistics>? callback = null;
+
         lock (_stateLock)
         {
             _statistics.TotalOperations++;
@@ -187,7 +244,7 @@ public class CircuitBreaker : IDisposable
 
                 if (_statistics.ConsecutiveSuccesses >= _configuration.SuccessThreshold)
                 {
-                    TransitionToClosed();
+                    callback = TransitionToClosedLocked();
                 }
             }
 
@@ -196,6 +253,8 @@ public class CircuitBreaker : IDisposable
                 _statistics.State,
                 _statistics.SuccessRate);
         }
+
+        callback?.Invoke(_statistics);
     }
 
     /// <summary>
@@ -203,16 +262,18 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     private void RecordFailure(Exception exception)
     {
+        // Evaluate user-provided predicate outside _stateLock to prevent re-entrancy/deadlocks.
+        if (_configuration.IsFailureException != null &&
+            !_configuration.IsFailureException(exception))
+        {
+            _logger?.LogDebug("Exception ignored by circuit breaker: {Exception}", exception.GetType().Name);
+            return;
+        }
+
+        Action<CircuitBreakerStatistics>? callback = null;
+
         lock (_stateLock)
         {
-            // Check if this exception should count as a failure
-            if (_configuration.IsFailureException != null &&
-                !_configuration.IsFailureException(exception))
-            {
-                _logger?.LogDebug("Exception ignored by circuit breaker: {Exception}", exception.GetType().Name);
-                return;
-            }
-
             _statistics.TotalOperations++;
             _statistics.FailedOperations++;
             _statistics.ConsecutiveFailures++;
@@ -232,15 +293,17 @@ public class CircuitBreaker : IDisposable
             {
                 if (ShouldOpenCircuit())
                 {
-                    TransitionToOpen();
+                    callback = TransitionToOpenLocked();
                 }
             }
             else if (_statistics.State == CircuitState.HalfOpen)
             {
                 // Any failure in half-open state reopens the circuit
-                TransitionToOpen();
+                callback = TransitionToOpenLocked();
             }
         }
+
+        callback?.Invoke(_statistics);
     }
 
     /// <summary>
@@ -273,13 +336,15 @@ public class CircuitBreaker : IDisposable
     }
 
     /// <summary>
-    /// Transitions circuit to open state
+    /// Transitions circuit to open state (caller must hold <see cref="_stateLock"/>).
+    /// Returns the callback to invoke after releasing the lock.
     /// </summary>
-    private void TransitionToOpen()
+    private Action<CircuitBreakerStatistics>? TransitionToOpenLocked()
     {
         _statistics.State = CircuitState.Open;
         _statistics.CircuitOpenedAt = DateTime.UtcNow;
         _statistics.LastStateChange = DateTime.UtcNow;
+        _statistics.ConfiguredOpenDuration = _configuration.OpenDuration;
         _statistics.CircuitOpenCount++;
 
         _logger?.LogError(
@@ -287,10 +352,8 @@ public class CircuitBreaker : IDisposable
             _statistics.ConsecutiveFailures,
             _statistics.FailurePercentage);
 
-        _configuration.OnCircuitOpen?.Invoke(_statistics);
-
-        // Set up recovery timer if automatic recovery is enabled
-        if (_configuration.EnableAutomaticRecovery)
+        // Set up recovery timer if automatic recovery is enabled and not disposed
+        if (!_disposed && _configuration.EnableAutomaticRecovery)
         {
             _recoveryTimer?.Dispose();
             _recoveryTimer = new Timer(
@@ -299,12 +362,15 @@ public class CircuitBreaker : IDisposable
                 _configuration.OpenDuration,
                 Timeout.InfiniteTimeSpan);
         }
+
+        return _configuration.OnCircuitOpen;
     }
 
     /// <summary>
-    /// Transitions circuit to half-open state
+    /// Transitions circuit to half-open state (caller must hold <see cref="_stateLock"/>).
+    /// Returns the callback to invoke after releasing the lock.
     /// </summary>
-    private void TransitionToHalfOpen()
+    private Action<CircuitBreakerStatistics>? TransitionToHalfOpenLocked()
     {
         _statistics.State = CircuitState.HalfOpen;
         _statistics.LastStateChange = DateTime.UtcNow;
@@ -312,13 +378,14 @@ public class CircuitBreaker : IDisposable
 
         _logger?.LogInformation("Circuit breaker entering half-open state for recovery testing");
 
-        _configuration.OnCircuitHalfOpen?.Invoke(_statistics);
+        return _configuration.OnCircuitHalfOpen;
     }
 
     /// <summary>
-    /// Transitions circuit to closed state
+    /// Transitions circuit to closed state (caller must hold <see cref="_stateLock"/>).
+    /// Returns the callback to invoke after releasing the lock.
     /// </summary>
-    private void TransitionToClosed()
+    private Action<CircuitBreakerStatistics>? TransitionToClosedLocked()
     {
         _statistics.State = CircuitState.Closed;
         _statistics.LastStateChange = DateTime.UtcNow;
@@ -328,7 +395,7 @@ public class CircuitBreaker : IDisposable
 
         _logger?.LogInformation("Circuit breaker closed. Service recovered successfully");
 
-        _configuration.OnCircuitClose?.Invoke(_statistics);
+        return _configuration.OnCircuitClose;
     }
 
     /// <summary>
@@ -336,13 +403,17 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     private void TryTransitionToHalfOpen()
     {
+        Action<CircuitBreakerStatistics>? callback = null;
+
         lock (_stateLock)
         {
-            if (_statistics.State == CircuitState.Open)
+            if (!_disposed && _statistics.State == CircuitState.Open)
             {
-                TransitionToHalfOpen();
+                callback = TransitionToHalfOpenLocked();
             }
         }
+
+        callback?.Invoke(_statistics);
     }
 
     /// <summary>
@@ -370,12 +441,16 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     public void Reset()
     {
+        Action<CircuitBreakerStatistics>? callback;
+
         lock (_stateLock)
         {
             _logger?.LogInformation("Circuit breaker manually reset");
-            TransitionToClosed();
+            callback = TransitionToClosedLocked();
             _recentOperations.Clear();
         }
+
+        callback?.Invoke(_statistics);
     }
 
     /// <summary>
@@ -383,11 +458,15 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     public void Trip()
     {
+        Action<CircuitBreakerStatistics>? callback;
+
         lock (_stateLock)
         {
             _logger?.LogWarning("Circuit breaker manually tripped");
-            TransitionToOpen();
+            callback = TransitionToOpenLocked();
         }
+
+        callback?.Invoke(_statistics);
     }
 
     /// <summary>
@@ -395,11 +474,17 @@ public class CircuitBreaker : IDisposable
     /// </summary>
     public void Dispose()
     {
-        if (_disposed) return;
+        Timer? timerToDispose;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
 
-        _recoveryTimer?.Dispose();
-        _disposed = true;
+            _disposed = true;
+            timerToDispose = _recoveryTimer;
+            _recoveryTimer = null;
+        }
 
+        timerToDispose?.Dispose();
         _logger?.LogInformation("Circuit breaker disposed");
     }
 }

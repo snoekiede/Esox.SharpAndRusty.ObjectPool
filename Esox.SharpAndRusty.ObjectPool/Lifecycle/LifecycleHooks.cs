@@ -92,7 +92,12 @@ public enum EvictionReason
     /// <summary>
     /// Manual eviction
     /// </summary>
-    Manual
+    Manual,
+
+    /// <summary>
+    /// Custom eviction predicate threw an exception and the resource was conservatively retired
+    /// </summary>
+    CustomPredicateFailed
 }
 /// <summary>
 /// Context information for lifecycle events
@@ -132,44 +137,81 @@ public class LifecycleEventContext<T> where T : notnull
 }
 
 /// <summary>
-/// Statistics about lifecycle hook executions
+/// Statistics about lifecycle hook executions. Counter mutations are thread-safe via <see cref="Interlocked"/>.
 /// </summary>
 public class LifecycleHookStatistics
 {
+    private long _createCalls;
+    private long _acquireCalls;
+    private long _returnCalls;
+    private long _disposeCalls;
+    private long _evictCalls;
+    private long _validationFailedCalls;
+    private long _errorCount;
+    private long _totalExecutionTicks;
+
     /// <summary>
     /// Total number of OnCreate calls
     /// </summary>
-    public long CreateCalls { get; set; }
+    public long CreateCalls
+    {
+        get => Interlocked.Read(ref _createCalls);
+        set => Interlocked.Exchange(ref _createCalls, value);
+    }
 
     /// <summary>
     /// Total number of OnAcquire calls
     /// </summary>
-    public long AcquireCalls { get; set; }
+    public long AcquireCalls
+    {
+        get => Interlocked.Read(ref _acquireCalls);
+        set => Interlocked.Exchange(ref _acquireCalls, value);
+    }
 
     /// <summary>
     /// Total number of OnReturn calls
     /// </summary>
-    public long ReturnCalls { get; set; }
+    public long ReturnCalls
+    {
+        get => Interlocked.Read(ref _returnCalls);
+        set => Interlocked.Exchange(ref _returnCalls, value);
+    }
 
     /// <summary>
     /// Total number of OnDispose calls
     /// </summary>
-    public long DisposeCalls { get; set; }
+    public long DisposeCalls
+    {
+        get => Interlocked.Read(ref _disposeCalls);
+        set => Interlocked.Exchange(ref _disposeCalls, value);
+    }
 
     /// <summary>
     /// Total number of OnEvict calls
     /// </summary>
-    public long EvictCalls { get; set; }
+    public long EvictCalls
+    {
+        get => Interlocked.Read(ref _evictCalls);
+        set => Interlocked.Exchange(ref _evictCalls, value);
+    }
 
     /// <summary>
     /// Total number of OnValidationFailed calls
     /// </summary>
-    public long ValidationFailedCalls { get; set; }
+    public long ValidationFailedCalls
+    {
+        get => Interlocked.Read(ref _validationFailedCalls);
+        set => Interlocked.Exchange(ref _validationFailedCalls, value);
+    }
 
     /// <summary>
     /// Total number of hook execution errors
     /// </summary>
-    public long ErrorCount { get; set; }
+    public long ErrorCount
+    {
+        get => Interlocked.Read(ref _errorCount);
+        set => Interlocked.Exchange(ref _errorCount, value);
+    }
 
     /// <summary>
     /// Last error that occurred during hook execution
@@ -179,12 +221,35 @@ public class LifecycleHookStatistics
     /// <summary>
     /// Average execution time for hooks
     /// </summary>
-    public TimeSpan AverageExecutionTime { get; set; }
+    public TimeSpan AverageExecutionTime
+    {
+        get
+        {
+            var totalCalls = CreateCalls + AcquireCalls + ReturnCalls + DisposeCalls + EvictCalls + ValidationFailedCalls;
+            return totalCalls > 0
+                ? TimeSpan.FromTicks(Interlocked.Read(ref _totalExecutionTicks) / totalCalls)
+                : TimeSpan.Zero;
+        }
+        set { }
+    }
 
     /// <summary>
     /// Total time spent executing hooks
     /// </summary>
-    public TimeSpan TotalExecutionTime { get; set; }
+    public TimeSpan TotalExecutionTime
+    {
+        get => TimeSpan.FromTicks(Interlocked.Read(ref _totalExecutionTicks));
+        set => Interlocked.Exchange(ref _totalExecutionTicks, value.Ticks);
+    }
+
+    internal void IncrementCreateCalls() => Interlocked.Increment(ref _createCalls);
+    internal void IncrementAcquireCalls() => Interlocked.Increment(ref _acquireCalls);
+    internal void IncrementReturnCalls() => Interlocked.Increment(ref _returnCalls);
+    internal void IncrementDisposeCalls() => Interlocked.Increment(ref _disposeCalls);
+    internal void IncrementEvictCalls() => Interlocked.Increment(ref _evictCalls);
+    internal void IncrementValidationFailedCalls() => Interlocked.Increment(ref _validationFailedCalls);
+    internal void IncrementErrorCount() => Interlocked.Increment(ref _errorCount);
+    internal void AddExecutionTime(TimeSpan duration) => Interlocked.Add(ref _totalExecutionTicks, duration.Ticks);
 }
 
 /// <summary>
@@ -222,7 +287,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnCreate?.Invoke(obj);
-            _statistics.CreateCalls++;
+            _statistics.IncrementCreateCalls();
         }, "OnCreate");
     }
 
@@ -241,7 +306,7 @@ public class LifecycleHookManager<T> where T : notnull
             {
                 _hooks.OnCreate?.Invoke(obj);
             }
-            _statistics.CreateCalls++;
+            _statistics.IncrementCreateCalls();
         }, "OnCreateAsync");
     }
 
@@ -253,7 +318,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnAcquire?.Invoke(obj);
-            _statistics.AcquireCalls++;
+            _statistics.IncrementAcquireCalls();
         }, "OnAcquire");
     }
 
@@ -272,7 +337,7 @@ public class LifecycleHookManager<T> where T : notnull
             {
                 _hooks.OnAcquire?.Invoke(obj);
             }
-            _statistics.AcquireCalls++;
+            _statistics.IncrementAcquireCalls();
         }, "OnAcquireAsync");
     }
 
@@ -284,7 +349,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnReturn?.Invoke(obj);
-            _statistics.ReturnCalls++;
+            _statistics.IncrementReturnCalls();
         }, "OnReturn");
     }
 
@@ -303,7 +368,7 @@ public class LifecycleHookManager<T> where T : notnull
             {
                 _hooks.OnReturn?.Invoke(obj);
             }
-            _statistics.ReturnCalls++;
+            _statistics.IncrementReturnCalls();
         }, "OnReturnAsync");
     }
 
@@ -315,7 +380,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnDispose?.Invoke(obj);
-            _statistics.DisposeCalls++;
+            _statistics.IncrementDisposeCalls();
         }, "OnDispose");
     }
 
@@ -334,7 +399,7 @@ public class LifecycleHookManager<T> where T : notnull
             {
                 _hooks.OnDispose?.Invoke(obj);
             }
-            _statistics.DisposeCalls++;
+            _statistics.IncrementDisposeCalls();
         }, "OnDisposeAsync");
     }
 
@@ -346,7 +411,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnEvict?.Invoke(obj, reason);
-            _statistics.EvictCalls++;
+            _statistics.IncrementEvictCalls();
         }, "OnEvict");
     }
 
@@ -358,7 +423,7 @@ public class LifecycleHookManager<T> where T : notnull
         ExecuteHook(() =>
         {
             _hooks.OnValidationFailed?.Invoke(obj);
-            _statistics.ValidationFailedCalls++;
+            _statistics.IncrementValidationFailedCalls();
         }, "OnValidationFailed");
     }
 
@@ -367,7 +432,7 @@ public class LifecycleHookManager<T> where T : notnull
     /// </summary>
     public LifecycleHookStatistics GetStatistics() => _statistics;
 
-    private ExtendedResult<Unit,Error> ExecuteHook(Action action, string hookName)
+    private void ExecuteHook(Action action, string hookName)
     {
         var startTime = DateTime.UtcNow;
         try
@@ -375,12 +440,11 @@ public class LifecycleHookManager<T> where T : notnull
             action();
 
             var duration = DateTime.UtcNow - startTime;
-            UpdateExecutionTime(duration);
-            return Unit.Value;
+            _statistics.AddExecutionTime(duration);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            _statistics.ErrorCount++;
+            _statistics.IncrementErrorCount();
             _statistics.LastError = ex;
             _errorHandler?.Invoke(ex, hookName);
 
@@ -389,8 +453,6 @@ public class LifecycleHookManager<T> where T : notnull
                 throw;
             }
         }
-
-        return Unit.Value;
     }
 
     private async Task ExecuteHookAsync(Func<Task> action, string hookName)
@@ -401,11 +463,11 @@ public class LifecycleHookManager<T> where T : notnull
             await action().ConfigureAwait(false);
 
             var duration = DateTime.UtcNow - startTime;
-            UpdateExecutionTime(duration);
+            _statistics.AddExecutionTime(duration);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            _statistics.ErrorCount++;
+            _statistics.IncrementErrorCount();
             _statistics.LastError = ex;
             _errorHandler?.Invoke(ex, hookName);
 
@@ -413,21 +475,6 @@ public class LifecycleHookManager<T> where T : notnull
             {
                 throw;
             }
-        }
-    }
-
-    private void UpdateExecutionTime(TimeSpan duration)
-    {
-        _statistics.TotalExecutionTime += duration;
-
-        var totalCalls = _statistics.CreateCalls + _statistics.AcquireCalls +
-                        _statistics.ReturnCalls + _statistics.DisposeCalls +
-                        _statistics.EvictCalls + _statistics.ValidationFailedCalls;
-
-        if (totalCalls > 0)
-        {
-            _statistics.AverageExecutionTime = TimeSpan.FromTicks(
-                _statistics.TotalExecutionTime.Ticks / totalCalls);
         }
     }
 }

@@ -1,5 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
+using Esox.SharpAndRusty.ObjectPool.Tests.Fixtures;
 using Esox.SharpAndRusty.ObjectPool.Tests.Models;
 using Microsoft.Extensions.Logging;
 using Esox.SharpAndRusty.Extensions;
@@ -45,26 +46,27 @@ public class ExtendedCoverageTests
         Assert.True(result.IsFailure);
     }
 
-    [Fact]
+    [Fact(Timeout = 20_000)]
     public async Task TestAsyncGetObjectEventualSuccess()
     {
         // Arrange
         var initialObjects = new List<int> { 1 };
-        var pool = new ObjectPool<int>(initialObjects);
+        using var pool = new ObjectPool<int>(initialObjects);
 
         // Get the only object
         var obj = pool.GetObject();
+        Assert.True(obj.IsSuccess);
 
-        // Start a task to get another object (will wait)
-        var getTask = Task.Run(async () => await pool.GetObjectAsync(TimeSpan.FromSeconds(2)));
+        // Start waiting for another object (registers waiter deterministically)
+        var getTask = pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1);
 
-        // Return the first object after a delay
-        await Task.Delay(100);
+        // Return the first object now that the waiter is registered
         obj.Unwrap().Dispose();
 
         // The getTask should now complete
         var result = await getTask;
-        Assert.NotNull(result);
+        Assert.True(result.IsSuccess, result.TryGetError(out var err) ? err.Message : "Expected success");
 
         // Clean up
         result.Unwrap().Dispose();
