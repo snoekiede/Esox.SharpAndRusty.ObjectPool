@@ -556,9 +556,17 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
             if (found && result is not null)
             {
-                _evictionManager?.RecordAccess(result);
-
-                _lifecycleHookManager?.ExecuteOnAcquire(result);
+                try
+                {
+                    _evictionManager?.RecordAccess(result);
+                    _lifecycleHookManager?.ExecuteOnAcquire(result);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    RetireObject(result, ObjectRetirementReason.PoolShutdown);
+                    Logger?.LogError(ex, "OnAcquire lifecycle hook failed for pooled resource; conservatively retired resource.");
+                    return Error.New($"Lifecycle hook failed during acquisition: {ex.Message}", ErrorKind.InvalidOperation);
+                }
 
                 if (IsShuttingDownOrDisposed)
                 {
@@ -636,10 +644,11 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                 // Execute acquire hook
                 _lifecycleHookManager?.ExecuteOnAcquire(newObject);
             }
-            catch
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 RetireObject(newObject, ObjectRetirementReason.PoolShutdown);
-                throw;
+                Logger?.LogError(ex, "Lifecycle hook failed after object creation; conservatively retired resource.");
+                return Error.New($"Lifecycle hook failed during acquisition: {ex.Message}", ErrorKind.InvalidOperation);
             }
 
             if (IsShuttingDownOrDisposed)
@@ -723,7 +732,26 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         ReleaseActiveSlot();
 
-        _lifecycleHookManager?.ExecuteOnReturn(unwrapped);
+        if (_lifecycleHookManager is not null)
+        {
+            try
+            {
+                _lifecycleHookManager.ExecuteOnReturn(unwrapped);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "OnReturn lifecycle hook failed; conservatively retiring resource.");
+                RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+                if (!IsShuttingDownOrDisposed)
+                {
+                    SignalCapacityAvailable();
+                }
+                statistics.IncrementReturned();
+                statistics.CurrentActiveObjects = ActiveLeaseCount;
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
+                return Error.New($"Lifecycle hook failed during return: {ex.Message}", ErrorKind.InvalidOperation);
+            }
+        }
 
         // Outstanding lease returned during or after shutdown: retire it instead of reintroducing it to the pool.
         if (IsShuttingDownOrDisposed)
@@ -831,7 +859,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
 
         if (_lifecycleHookManager is not null)
         {
-            await _lifecycleHookManager.ExecuteOnReturnAsync(unwrapped).ConfigureAwait(false);
+            try
+            {
+                await _lifecycleHookManager.ExecuteOnReturnAsync(unwrapped).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Logger?.LogError(ex, "OnReturnAsync lifecycle hook failed; conservatively retiring resource.");
+                await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+                if (!IsShuttingDownOrDisposed)
+                {
+                    SignalCapacityAvailable();
+                }
+                statistics.IncrementReturned();
+                statistics.CurrentActiveObjects = ActiveLeaseCount;
+                statistics.CurrentAvailableObjects = AvailableObjectCount;
+                return Error.New($"Lifecycle hook failed during return: {ex.Message}", ErrorKind.InvalidOperation);
+            }
         }
 
         // Outstanding lease returned during or after shutdown: retire asynchronously instead of reintroducing it.

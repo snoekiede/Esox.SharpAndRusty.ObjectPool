@@ -32,15 +32,34 @@ internal static class ObjectRetirement
     {
         evictionManager?.UntrackObject(obj);
 
-        NotifyPreDisposalHooks(obj, reason, lifecycleHooks, evictionReason);
-
-        if (!shouldDispose)
+        try
         {
-            return;
-        }
+            NotifyPreDisposalHooks(obj, reason, lifecycleHooks, evictionReason, logger);
 
-        lifecycleHooks?.ExecuteOnDispose(obj);
-        DisposeSync(obj, logger);
+            if (!shouldDispose)
+            {
+                return;
+            }
+
+            if (lifecycleHooks is not null)
+            {
+                try
+                {
+                    lifecycleHooks.ExecuteOnDispose(obj);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    logger?.LogError(ex, "OnDispose lifecycle hook threw during retirement of {Type}; continuing resource disposal.", typeof(T).Name);
+                }
+            }
+        }
+        finally
+        {
+            if (shouldDispose)
+            {
+                DisposeSync(obj, logger);
+            }
+        }
     }
 
     public static async ValueTask RetireAsync<T>(
@@ -55,40 +74,63 @@ internal static class ObjectRetirement
     {
         evictionManager?.UntrackObject(obj);
 
-        NotifyPreDisposalHooks(obj, reason, lifecycleHooks, evictionReason);
-
-        if (!shouldDispose)
+        try
         {
-            return;
-        }
+            NotifyPreDisposalHooks(obj, reason, lifecycleHooks, evictionReason, logger);
 
-        if (lifecycleHooks is not null)
+            if (!shouldDispose)
+            {
+                return;
+            }
+
+            if (lifecycleHooks is not null)
+            {
+                try
+                {
+                    await lifecycleHooks.ExecuteOnDisposeAsync(obj).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    logger?.LogError(ex, "OnDisposeAsync lifecycle hook threw during retirement of {Type}; continuing resource disposal.", typeof(T).Name);
+                }
+            }
+        }
+        finally
         {
-            await lifecycleHooks.ExecuteOnDisposeAsync(obj).ConfigureAwait(false);
+            if (shouldDispose)
+            {
+                await DisposeAsync(obj, useAsyncDisposal, logger).ConfigureAwait(false);
+            }
         }
-
-        await DisposeAsync(obj, useAsyncDisposal, logger).ConfigureAwait(false);
     }
 
     private static void NotifyPreDisposalHooks<T>(
         T obj,
         ObjectRetirementReason reason,
         LifecycleHookManager<T>? lifecycleHooks,
-        EvictionReason evictionReason) where T : notnull
+        EvictionReason evictionReason,
+        ILogger? logger) where T : notnull
     {
         if (lifecycleHooks is null)
         {
             return;
         }
 
-        switch (reason)
+        try
         {
-            case ObjectRetirementReason.ValidationFailed:
-                lifecycleHooks.ExecuteOnValidationFailed(obj);
-                break;
-            case ObjectRetirementReason.Eviction:
-                lifecycleHooks.ExecuteOnEvict(obj, evictionReason);
-                break;
+            switch (reason)
+            {
+                case ObjectRetirementReason.ValidationFailed:
+                    lifecycleHooks.ExecuteOnValidationFailed(obj);
+                    break;
+                case ObjectRetirementReason.Eviction:
+                    lifecycleHooks.ExecuteOnEvict(obj, evictionReason);
+                    break;
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            logger?.LogError(ex, "Pre-disposal lifecycle hook threw during {Reason} retirement of {Type}; continuing resource disposal.", reason, typeof(T).Name);
         }
     }
 

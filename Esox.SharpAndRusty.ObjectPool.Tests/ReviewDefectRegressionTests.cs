@@ -325,6 +325,211 @@ public class ReviewDefectRegressionTests
         Assert.Equal("2.0.0", observedMeterVersion);
     }
 
+    [Fact]
+    public void DynamicObjectPool_ThrowingOnAcquireHook_ReusedObject_RetiresOnce_DoesNotTripCircuitBreaker_AndReleasesCapacity()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var existing = tracker.Create();
+        var throwOnAcquire = true;
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxActiveObjects = 1,
+            ContinueOnLifecycleHookError = false,
+            CircuitBreakerConfiguration = new CircuitBreakerConfiguration
+            {
+                FailureThreshold = 1,
+                OpenDuration = TimeSpan.FromSeconds(30)
+            },
+            LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+            {
+                OnAcquire = _ =>
+                {
+                    if (throwOnAcquire)
+                    {
+                        throw new InvalidOperationException("OnAcquire boom");
+                    }
+                }
+            }
+        };
+
+        using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            [existing],
+            config);
+
+        var failed = pool.GetObject();
+        Assert.True(failed.IsFailure);
+        Assert.True(failed.TryGetError(out var err));
+        Assert.NotEqual(PoolErrorKind.FactoryFailure, err.GetPoolErrorKind());
+
+        // Existing resource must have been retired and disposed exactly once (not leaked).
+        Assert.Equal(1, existing.TotalDisposeCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(0, pool.AvailableObjectCount);
+
+        // Factory circuit breaker must remain Closed (0 failures).
+        var cbStats = pool.GetCircuitBreakerStatistics();
+        Assert.NotNull(cbStats);
+        Assert.Equal(CircuitState.Closed, cbStats.State);
+        Assert.Equal(0, cbStats.FailedOperations);
+
+        // Active capacity was rolled back so a subsequent acquisition succeeds once the hook stops throwing.
+        throwOnAcquire = false;
+        using (var lease = pool.GetObject().Unwrap())
+        {
+            Assert.NotSame(existing, lease.Unwrap());
+        }
+
+        pool.Dispose();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact]
+    public async Task DynamicObjectPool_ThrowingOnReturnHook_SyncAndAsync_RetiresOnce_WakesCapacityWaiter_AndDoesNotThrowFromUsing()
+    {
+        var tracker = new InstrumentedResourceTracker();
+
+        // Sync return hook throwing (via `using` disposal)
+        using (var syncPool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            new PoolConfiguration<InstrumentedPooledResource>
+            {
+                MaxActiveObjects = 1,
+                ContinueOnLifecycleHookError = false,
+                LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+                {
+                    OnReturn = _ => throw new InvalidOperationException("OnReturn boom")
+                }
+            }))
+        {
+            var lease1 = syncPool.GetObject().Unwrap();
+            var resource1 = lease1.Unwrap();
+
+            var waiterTask = syncPool.GetObjectAsync(TimeSpan.FromSeconds(5));
+            await PoolTestSync.WaitUntilWaiterCountAsync(syncPool, expectedCount: 1);
+
+            // Disposing lease1 triggers OnReturn -> throws -> resource1 retired once, waiter woken, no exception thrown.
+            lease1.Dispose();
+            Assert.Equal(1, resource1.TotalDisposeCount);
+
+            var acquired = await waiterTask.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(acquired.IsSuccess);
+            using var lease2 = acquired.Unwrap();
+            Assert.NotSame(resource1, lease2.Unwrap());
+        }
+
+        // Async return hook throwing (via `await using` disposal)
+        await using (var asyncPool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            new PoolConfiguration<InstrumentedPooledResource>
+            {
+                MaxActiveObjects = 1,
+                ContinueOnLifecycleHookError = false,
+                LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+                {
+                    OnReturnAsync = async _ =>
+                    {
+                        await Task.Yield();
+                        throw new InvalidOperationException("OnReturnAsync boom");
+                    }
+                }
+            }))
+        {
+            var lease1 = asyncPool.GetObject().Unwrap();
+            var resource1 = lease1.Unwrap();
+
+            var waiterTask = asyncPool.GetObjectAsync(TimeSpan.FromSeconds(5));
+            await PoolTestSync.WaitUntilWaiterCountAsync(asyncPool, expectedCount: 1);
+
+            await lease1.DisposeAsync();
+            Assert.Equal(1, resource1.TotalDisposeCount);
+
+            var acquired = await waiterTask.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(acquired.IsSuccess);
+            await using var lease2 = acquired.Unwrap();
+            Assert.NotSame(resource1, lease2.Unwrap());
+        }
+
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact]
+    public async Task DynamicObjectPool_ThrowingOnDisposeHook_DuringShutdown_StillDisposesAllPooledResources()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var syncItems = new List<InstrumentedPooledResource> { tracker.Create(), tracker.Create(), tracker.Create() };
+        var asyncItems = new List<InstrumentedPooledResource> { tracker.Create(), tracker.Create(), tracker.Create() };
+
+        var syncPool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            syncItems,
+            new PoolConfiguration<InstrumentedPooledResource>
+            {
+                ContinueOnLifecycleHookError = false,
+                LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+                {
+                    OnDispose = _ => throw new InvalidOperationException("OnDispose boom")
+                }
+            });
+
+        syncPool.Dispose();
+        Assert.All(syncItems, item => Assert.Equal(1, item.TotalDisposeCount));
+
+        var asyncPool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            asyncItems,
+            new PoolConfiguration<InstrumentedPooledResource>
+            {
+                ContinueOnLifecycleHookError = false,
+                LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+                {
+                    OnDisposeAsync = async _ =>
+                    {
+                        await Task.Yield();
+                        throw new InvalidOperationException("OnDisposeAsync boom");
+                    }
+                }
+            });
+
+        await asyncPool.DisposeAsync();
+        Assert.All(asyncItems, item => Assert.Equal(1, item.TotalDisposeCount));
+
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact]
+    public void DynamicObjectPool_ThrowingOnValidationFailedHook_StillDisposesInvalidResourceOnce()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var item = tracker.Create();
+
+        using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            () => tracker.Create(),
+            [item],
+            new PoolConfiguration<InstrumentedPooledResource>
+            {
+                ValidateOnReturn = true,
+                ValidationFunction = _ => Types.Error.New("Invalid"),
+                ContinueOnLifecycleHookError = false,
+                LifecycleHooks = new ObjectPool.Lifecycle.LifecycleHooks<InstrumentedPooledResource>
+                {
+                    OnValidationFailed = _ => throw new InvalidOperationException("OnValidationFailed boom")
+                }
+            });
+
+        var lease = pool.GetObject().Unwrap();
+        var ret = pool.ReturnObject(lease);
+
+        Assert.True(ret.IsFailure);
+        Assert.Equal(PoolErrorKind.ValidationFailed, ret.TryGetError(out var err) ? err.GetPoolErrorKind() : null);
+        Assert.Equal(1, item.TotalDisposeCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(0, pool.AvailableObjectCount);
+
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
     private sealed class AsyncBlockingDisposableResource(
         TaskCompletionSource entered,
         TaskCompletionSource release) : IAsyncDisposable
