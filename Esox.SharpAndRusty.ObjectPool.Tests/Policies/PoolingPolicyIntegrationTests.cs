@@ -241,12 +241,12 @@ public class PoolingPolicyIntegrationTests
             Assert.Same(b, queried.Unwrap());
         }
 
-        // Scan popped A (re-enqueued behind C), matched B; B was returned last -> FIFO order is C, A, B.
+        // Scan matched B while preserving A before C; B returned last -> FIFO order is A, C, B.
         using var r1 = pool.GetObject().Unwrap();
         using var r2 = pool.GetObject().Unwrap();
         using var r3 = pool.GetObject().Unwrap();
 
-        Assert.Equal(["C", "A", "B"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name]);
+        Assert.Equal(["A", "C", "B"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name]);
     }
 
     [Fact]
@@ -495,5 +495,141 @@ public class PoolingPolicyIntegrationTests
         Assert.True(policy.TryTake(out var taken));
         Assert.Equal("OK", taken!.Name);
         Assert.Equal(0, policy.Count);
+    }
+
+    [Fact]
+    public void QueryableFifo_PredicateMatchingFinalElement_PreservesRelativeOrderOfRemainingResources()
+    {
+        var a = new NamedResource("A");
+        var b = new NamedResource("B");
+        var c = new NamedResource("C");
+        var d = new NamedResource("D");
+
+        using var pool = new QueryableObjectPool<NamedResource>(
+            [a, b, c, d],
+            new PoolConfiguration<NamedResource> { PoolingPolicyType = PoolingPolicyType.Fifo });
+
+        // Temporarily pops A, B, C, then matches final element D.
+        using var leaseD = pool.GetObject(r => r.Name == "D").Unwrap();
+        Assert.Same(d, leaseD.Unwrap());
+
+        // Remaining unaffected resources MUST remain in FIFO order: A, B, C (not reversed to C, B, A).
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        using var r3 = pool.GetObject().Unwrap();
+
+        Assert.Equal(["A", "B", "C"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name]);
+    }
+
+    [Fact]
+    public void QueryableFifo_PredicateWithNoMatch_PreservesFifoOrderOfAllResources()
+    {
+        var a = new NamedResource("A");
+        var b = new NamedResource("B");
+        var c = new NamedResource("C");
+        var d = new NamedResource("D");
+
+        using var pool = new QueryableObjectPool<NamedResource>(
+            [a, b, c, d],
+            new PoolConfiguration<NamedResource> { PoolingPolicyType = PoolingPolicyType.Fifo });
+
+        var miss = pool.GetObject(r => r.Name == "Missing");
+        Assert.True(miss.IsFailure);
+
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        using var r3 = pool.GetObject().Unwrap();
+        using var r4 = pool.GetObject().Unwrap();
+
+        Assert.Equal(["A", "B", "C", "D"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name, r4.Unwrap().Name]);
+    }
+
+    [Fact]
+    public void QueryableFifo_ThrowingPredicate_PreservesFifoOrderOfAllResources()
+    {
+        var a = new NamedResource("A");
+        var b = new NamedResource("B");
+        var c = new NamedResource("C");
+        var d = new NamedResource("D");
+
+        using var pool = new QueryableObjectPool<NamedResource>(
+            [a, b, c, d],
+            new PoolConfiguration<NamedResource> { PoolingPolicyType = PoolingPolicyType.Fifo });
+
+        Assert.Throws<InvalidOperationException>(() =>
+            pool.GetObject(r =>
+            {
+                if (r.Name == "C")
+                {
+                    throw new InvalidOperationException("Predicate failure on C");
+                }
+                return false;
+            }));
+
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        using var r3 = pool.GetObject().Unwrap();
+        using var r4 = pool.GetObject().Unwrap();
+
+        Assert.Equal(["A", "B", "C", "D"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name, r4.Unwrap().Name]);
+    }
+
+    [Fact]
+    public void DynamicFifo_EvictionInMiddleOfQueue_PreservesRelativeOrderOfUnaffectedResources()
+    {
+        var a = new NamedResource("A");
+        var b = new NamedResource("B-Expired");
+        var c = new NamedResource("C");
+        var d = new NamedResource("D");
+
+        var config = new PoolConfiguration<NamedResource>
+        {
+            PoolingPolicyType = PoolingPolicyType.Fifo,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) => obj is NamedResource r && r.Name.Contains("Expired")
+            }
+        };
+
+        using var pool = new DynamicObjectPool<NamedResource>(() => new NamedResource("Fresh"), [a, b, c, d], config);
+
+        pool.TriggerEviction();
+
+        Assert.Equal(1, b.DisposeCount);
+        Assert.Equal(3, pool.AvailableObjectCount);
+
+        // Unaffected resources must preserve exact relative FIFO order: A, C, D.
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        using var r3 = pool.GetObject().Unwrap();
+
+        Assert.Equal(["A", "C", "D"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name]);
+    }
+
+    [Fact]
+    public void QueryableLifo_PredicateMatchingBottomElement_StillPreservesLifoOrder()
+    {
+        var a = new NamedResource("A");
+        var b = new NamedResource("B");
+        var c = new NamedResource("C");
+        var d = new NamedResource("D");
+
+        // ConcurrentStack initialized with [a, b, c, d] has top -> bottom: D, C, B, A.
+        using var pool = new QueryableObjectPool<NamedResource>(
+            [a, b, c, d],
+            new PoolConfiguration<NamedResource> { PoolingPolicyType = PoolingPolicyType.Lifo });
+
+        using var leaseA = pool.GetObject(r => r.Name == "A").Unwrap();
+        Assert.Same(a, leaseA.Unwrap());
+
+        // Remaining LIFO order must still be D, C, B.
+        using var r1 = pool.GetObject().Unwrap();
+        using var r2 = pool.GetObject().Unwrap();
+        using var r3 = pool.GetObject().Unwrap();
+
+        Assert.Equal(["D", "C", "B"], [r1.Unwrap().Name, r2.Unwrap().Name, r3.Unwrap().Name]);
     }
 }

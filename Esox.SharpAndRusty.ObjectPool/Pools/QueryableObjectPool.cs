@@ -399,8 +399,23 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 var restoredAny = poppedCount > 0;
                 if (restoredAny && poppedBuffer is not null)
                 {
-                    Array.Reverse(poppedBuffer, 0, poppedCount);
-                    PushAvailableRange(poppedBuffer, 0, poppedCount);
+                    if (IsQueueOrderedPolicy && !IsShuttingDownOrDisposed)
+                    {
+                        // Drain remaining queued items (bounded by current snapshot count) so
+                        // unaffected items retain their exact relative FIFO/LRU/RoundRobin order.
+                        var tailCount = AvailableObjectCount;
+                        for (var i = 0; i < tailCount && !IsShuttingDownOrDisposed; i++)
+                        {
+                            if (!TryPopAvailable(out var tailItem))
+                            {
+                                break;
+                            }
+
+                            AppendToRentedBuffer(ref poppedBuffer, ref poppedCount, tailItem);
+                        }
+                    }
+
+                    RestoreAvailableRange(poppedBuffer!, 0, poppedCount);
                 }
 
                 if (poppedBuffer is not null)

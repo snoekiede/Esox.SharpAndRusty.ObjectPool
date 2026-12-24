@@ -446,6 +446,40 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
+    /// Returns <c>true</c> when the configured pooling policy is queue-ordered (FIFO, RoundRobin, or LRU)
+    /// and temporarily popped items should be restored in pop order rather than reversed.
+    /// </summary>
+    protected bool IsQueueOrderedPolicy =>
+        Configuration.PoolingPolicyType is PoolingPolicyType.Fifo
+            or PoolingPolicyType.RoundRobin
+            or PoolingPolicyType.LeastRecentlyUsed;
+
+    /// <summary>
+    /// Restores a contiguous range of items that were temporarily popped (in pop order) during a
+    /// predicate scan or eviction pass, preserving policy-appropriate relative ordering:
+    /// reverses for LIFO stacks, and restores in pop order without reversing for FIFO, RoundRobin,
+    /// LRU, and Priority policies.
+    /// </summary>
+    protected void RestoreAvailableRange(T[] items, int startIndex, int count)
+    {
+        if (count <= 0)
+        {
+            return;
+        }
+
+        if (_poolingPolicy is null)
+        {
+            // LIFO stack: reverse pop order so items[startIndex] returns to the top of the stack.
+            Array.Reverse(items, startIndex, count);
+            this.AvailableObjects.PushRange(items, startIndex, count);
+            Interlocked.Add(ref _publishedAvailableCount, count);
+            return;
+        }
+
+        PushAvailableRange(items, startIndex, count);
+    }
+
+    /// <summary>
     /// Enumerates a point-in-time snapshot of currently available objects from either the configured
     /// <see cref="IPoolingPolicy{T}"/> or <see cref="AvailableObjects"/>.
     /// </summary>

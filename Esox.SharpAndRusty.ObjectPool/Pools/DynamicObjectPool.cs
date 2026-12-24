@@ -401,8 +401,23 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
                         }
                         else
                         {
-                            Array.Reverse(retainedBuffer, 0, retainedCount);
-                            PushAvailableRange(retainedBuffer, 0, retainedCount);
+                            if (IsQueueOrderedPolicy && !IsShuttingDownOrDisposed)
+                            {
+                                // Drain remaining queued items (bounded by current snapshot count) so
+                                // unaffected items retain their exact relative FIFO/LRU/RoundRobin order.
+                                var tailCount = AvailableObjectCount;
+                                for (var i = 0; i < tailCount && !IsShuttingDownOrDisposed; i++)
+                                {
+                                    if (!TryPopAvailable(out var tailItem))
+                                    {
+                                        break;
+                                    }
+
+                                    AppendToRetainedBuffer(ref retainedBuffer, ref retainedCount, tailItem);
+                                }
+                            }
+
+                            RestoreAvailableRange(retainedBuffer!, 0, retainedCount);
                             if (IsShuttingDownOrDisposed)
                             {
                                 DrainAvailableObjects();
