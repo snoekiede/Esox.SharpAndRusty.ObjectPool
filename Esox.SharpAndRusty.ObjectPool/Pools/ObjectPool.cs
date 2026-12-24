@@ -362,22 +362,50 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     /// </summary>
     protected void PushAvailable(T item)
     {
-        _ownedReferences?.TryUpdate(item, ReferenceStateAvailable, ReferenceStateInFlight);
+        if (!TryPushAvailable(item, out var publishException))
+        {
+            throw publishException!;
+        }
+    }
+
+    /// <summary>
+    /// Attempts to publish <paramref name="item"/> into the backing store without leaking ownership
+    /// or capacity counters if a user-provided policy callback (such as a priority selector) throws.
+    /// On failure, the caller retains ownership of <paramref name="item"/> in <see cref="ReferenceStateInFlight"/>
+    /// and must release its available capacity reservation and retire the item.
+    /// </summary>
+    protected bool TryPushAvailable(T item, out Exception? publishException)
+    {
         if (_poolingPolicy is not null)
         {
-            _poolingPolicy.Add(item);
+            try
+            {
+                _poolingPolicy.Add(item);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                publishException = ex;
+                return false;
+            }
         }
         else
         {
             this.AvailableObjects.Push(item);
         }
 
+        // Transition reference ownership after publication succeeds. If a concurrent consumer already
+        // popped and registered this item while it was in ReferenceStateInFlight, TryUpdate is a no-op.
+        _ownedReferences?.TryUpdate(item, ReferenceStateAvailable, ReferenceStateInFlight);
         Interlocked.Increment(ref _publishedAvailableCount);
+        publishException = null;
+        return true;
     }
 
     /// <summary>
     /// Restores a contiguous range of already-available items temporarily popped during a scan
     /// back into the backing store and updates the O(1) published counter.
+    /// If a policy callback throws for an individual item, that item's available reservation is
+    /// released, the item is conservatively retired once, and restoration continues for all remaining items.
     /// </summary>
     protected void PushAvailableRange(T[] items, int startIndex, int count)
     {
@@ -388,17 +416,67 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
         if (_poolingPolicy is not null)
         {
+            var published = 0;
             for (var i = 0; i < count; i++)
             {
-                _poolingPolicy.Add(items[startIndex + i]);
+                var item = items[startIndex + i];
+                try
+                {
+                    _poolingPolicy.Add(item);
+                    published++;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    Logger?.LogError(ex, "Pooling policy failed while restoring available object; conservatively retiring resource.");
+                    ReleaseAvailableSlot();
+                    RetireObject(item, ObjectRetirementReason.PoolShutdown);
+                }
+            }
+
+            if (published > 0)
+            {
+                Interlocked.Add(ref _publishedAvailableCount, published);
             }
         }
         else
         {
             this.AvailableObjects.PushRange(items, startIndex, count);
+            Interlocked.Add(ref _publishedAvailableCount, count);
+        }
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> when the configured pooling policy is queue-ordered (FIFO, RoundRobin, or LRU)
+    /// and temporarily popped items should be restored in pop order rather than reversed.
+    /// </summary>
+    protected bool IsQueueOrderedPolicy =>
+        Configuration.PoolingPolicyType is PoolingPolicyType.Fifo
+            or PoolingPolicyType.RoundRobin
+            or PoolingPolicyType.LeastRecentlyUsed;
+
+    /// <summary>
+    /// Restores a contiguous range of items that were temporarily popped (in pop order) during a
+    /// predicate scan or eviction pass, preserving policy-appropriate relative ordering:
+    /// reverses for LIFO stacks, and restores in pop order without reversing for FIFO, RoundRobin,
+    /// LRU, and Priority policies.
+    /// </summary>
+    protected void RestoreAvailableRange(T[] items, int startIndex, int count)
+    {
+        if (count <= 0)
+        {
+            return;
         }
 
-        Interlocked.Add(ref _publishedAvailableCount, count);
+        if (_poolingPolicy is null)
+        {
+            // LIFO stack: reverse pop order so items[startIndex] returns to the top of the stack.
+            Array.Reverse(items, startIndex, count);
+            this.AvailableObjects.PushRange(items, startIndex, count);
+            Interlocked.Add(ref _publishedAvailableCount, count);
+            return;
+        }
+
+        PushAvailableRange(items, startIndex, count);
     }
 
     /// <summary>
@@ -711,7 +789,22 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return PoolErrorExtensions.PoolAtMaxSizeError;
         }
 
-        PushAvailable(unwrapped);
+        if (!TryPushAvailable(unwrapped, out var publishException))
+        {
+            Logger?.LogError(publishException, "Pooling policy failed during return; conservatively retiring resource.");
+            ReleaseAvailableSlot();
+            RetireObject(unwrapped, ObjectRetirementReason.PoolShutdown);
+            if (!IsShuttingDownOrDisposed)
+            {
+                SignalCapacityAvailable();
+            }
+
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return Error.New($"Pooling policy failed during return: {publishException!.Message}", ErrorKind.InvalidOperation);
+        }
+
         if (IsShuttingDownOrDisposed)
         {
             DrainAvailableObjects();
@@ -835,7 +928,22 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return PoolErrorExtensions.PoolAtMaxSizeError;
         }
 
-        PushAvailable(unwrapped);
+        if (!TryPushAvailable(unwrapped, out var publishException))
+        {
+            Logger?.LogError(publishException, "Pooling policy failed during async return; conservatively retiring resource.");
+            ReleaseAvailableSlot();
+            await RetireObjectAsync(unwrapped, ObjectRetirementReason.PoolShutdown).ConfigureAwait(false);
+            if (!IsShuttingDownOrDisposed)
+            {
+                SignalCapacityAvailable();
+            }
+
+            statistics.IncrementReturned();
+            statistics.CurrentActiveObjects = ActiveLeaseCount;
+            statistics.CurrentAvailableObjects = AvailableObjectCount;
+            return Error.New($"Pooling policy failed during return: {publishException!.Message}", ErrorKind.InvalidOperation);
+        }
+
         if (IsShuttingDownOrDisposed)
         {
             await DrainAvailableObjectsAsync().ConfigureAwait(false);

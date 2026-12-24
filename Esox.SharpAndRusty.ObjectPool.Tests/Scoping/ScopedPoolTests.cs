@@ -453,6 +453,11 @@ public class ScopedPoolTests
         // Missing tenant ID must throw rather than silently sharing a default pool across tenants.
         activeTenant = null;
         Assert.Throws<InvalidOperationException>(() => manager.GetObject());
+
+        // Bypassing automatic resolution via explicit GetPoolForScope with a non-tenant scope must also throw immediately.
+        var nonTenantScope = new PoolScope("some-scope");
+        Assert.Throws<InvalidOperationException>(() => manager.GetPoolForScope(nonTenantScope));
+        Assert.DoesNotContain(nonTenantScope, manager.GetActiveScopes());
     }
 
     [Fact]
