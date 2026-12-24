@@ -486,6 +486,32 @@ public class ScopedPoolTests
             Assert.Equal("tenant-beta", lease.Unwrap().Make);
         }
     }
+
+    [Fact]
+    public void FluentBuilderScopingPlaceholders_ThrowNotSupportedExceptionInsteadOfSilentlyIgnoringIsolation()
+    {
+        var services = new ServiceCollection();
+
+#pragma warning disable CS0618 // Intentionally testing obsolete placeholder methods
+        var tenantEx = Assert.Throws<NotSupportedException>(() =>
+            services.AddObjectPool<Car>(builder => builder
+                .WithFactory(() => new Car("A", "B"))
+                .WithTenantScoping()));
+        Assert.Contains("AddTenantScopedObjectPool", tenantEx.Message);
+
+        var userEx = Assert.Throws<NotSupportedException>(() =>
+            services.AddObjectPool<Car>(builder => builder
+                .WithFactory(() => new Car("A", "B"))
+                .WithUserScoping()));
+        Assert.Contains("AddCustomScopedObjectPool", userEx.Message);
+
+        var customEx = Assert.Throws<NotSupportedException>(() =>
+            services.AddObjectPool<Car>(builder => builder
+                .WithFactory(() => new Car("A", "B"))
+                .WithCustomScoping(() => PoolScope.FromTenant("t1"))));
+        Assert.Contains("AddCustomScopedObjectPool", customEx.Message);
+#pragma warning restore CS0618
+    }
 }
 
 public class DisposableCar(string make, string model) : Car(make, model), IDisposable

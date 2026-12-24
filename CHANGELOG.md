@@ -6,6 +6,27 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [2.0.1] — 2026-12-24
+
+### Added
+- **Explicit tenant identifier resolver overload for `AddTenantScopedObjectPool<T>`:** Accepts `Func<IServiceProvider, string> tenantIdResolver` so callers can bind tenant isolation to a trusted application identity (such as authenticated claims) without taking an ASP.NET Core dependency in the core package.
+- **Consumer-facing integration tests:** Added end-to-end integration tests for all configurable pooling policies (`Lifo`, `Fifo`, `Priority`, `LeastRecentlyUsed`, `RoundRobin`), policy-aware predicate/eviction ordering, throwing priority selectors, and tenant isolation.
+
+### Fixed
+- **Connected configured pooling policies:** `ObjectPool<T>` (and derived `DynamicObjectPool<T>` and `QueryableObjectPool<T>`) now consumes `PoolConfiguration<T>.PoolingPolicyType` (`Lifo`, `Fifo`, `Priority`, `LeastRecentlyUsed`, `RoundRobin`) via `PoolingPolicyFactory`, while preserving the zero-overhead `ConcurrentStack<T>` fast path for default `Lifo`.
+- **Exception-safe priority selector execution and publication:** `PriorityPoolingPolicy<T>` now evaluates user-provided priority selectors outside its internal lock, and `ObjectPool<T>` / `DynamicObjectPool<T>` / `QueryableObjectPool<T>` roll back available capacity reservations, retire affected resources once, signal waiters, and avoid escaping `Dispose()` / `DisposeAsync()` when policy insertion throws on return, warm-up, or bulk restoration.
+- **Policy-aware restoration during predicate searches and eviction:** Replaced unconditional `Array.Reverse` with `RestoreAvailableRange` so predicate searches (matching final element, middle element, no match, or throwing predicate) and eviction passes preserve the relative ordering of unaffected resources in FIFO, RoundRobin, and LRU pools as well as LIFO pools.
+- **Prevented silent tenant-isolation fallback:** `ScopedPoolConfiguration.ResolutionStrategy` now defaults to `ScopeResolutionStrategy.Ambient`, and unimplemented `HttpContext` and `DependencyInjection` strategies throw `NotSupportedException` instead of silently falling back to a shared `"default"` scope.
+- **Unified tenant identifier validation:** Both `AddTenantScopedObjectPool<T>` overloads now eagerly validate `PoolScope.TenantId` before creating a scoped pool, rejecting non-tenant scopes passed to `GetPoolForScope` / `GetObjectForScope` with `InvalidOperationException`.
+- **Deprecated no-op fluent scoping placeholders:** `ObjectPoolBuilder<T>.WithTenantScoping`, `WithUserScoping`, and `WithCustomScoping` are now marked `[Obsolete]` and throw `NotSupportedException` instead of silently registering an unscoped singleton pool.
+- **Deterministic O(1) LRU ordering & reference identity:** Upgraded `LeastRecentlyUsedPolicy<T>` to deterministic O(1) `LinkedList<T>` ordering independent of system clock resolution, with reference-identity tracking for reference types.
+
+### Compatibility
+- Applications configuring `ScopeResolutionStrategy.HttpContext` or `ScopeResolutionStrategy.DependencyInjection` will now receive `NotSupportedException` instead of silently falling back to a shared `"default"` scope; configure an explicit `CustomScopeResolver` (or the `AddTenantScopedObjectPool<T>` overload accepting `tenantIdResolver`), an `AmbientPoolScope`, or pass an explicit `PoolScope` to `GetPoolForScope` / `GetObjectForScope`.
+- Calls to `ObjectPoolBuilder<T>.WithTenantScoping`, `WithUserScoping`, or `WithCustomScoping` now fail fast with `NotSupportedException`; migrate to `AddTenantScopedObjectPool<T>()`, `AddAmbientScopedObjectPool<T>()`, or `AddCustomScopedObjectPool<T>()`.
+
+---
+
 ## [2.0.0] — 2026-12-24
 
 See [MIGRATION_2_0.md](MIGRATION_2_0.md) for upgrade guidance and breaking changes.
@@ -27,8 +48,6 @@ See [MIGRATION_2_0.md](MIGRATION_2_0.md) for upgrade guidance and breaking chang
 - **Fast-fail non-retryable errors in `GetObjectAsync`:** Only `Exhausted` and `CapacityReached` wait for availability; `CircuitBreakerOpen`, `FactoryFailure`, `Disposed`, and `DuplicateResource` return immediately.
 - **Deduplicated `QueryableObjectPool<T>`:** Refactored `QueryableObjectPool<T>` to derive directly from `ObjectPool<T>`, eliminating duplicated acquisition, return, validation, metrics, health check, async waiting, and disposal logic.
 - **Hardened warm-up:** Registers reference ownership, lifecycle hooks, and eviction metadata before publishing warmed-up objects; retires unused objects on cancellation, failure, or shutdown.
-- **Strict tenant-scope resolution:** `ScopedPoolConfiguration.ResolutionStrategy` now defaults to `ScopeResolutionStrategy.Ambient`, and unimplemented `HttpContext` / `DependencyInjection` strategies now throw `NotSupportedException` instead of silently falling back to a shared `"default"` scope. Added an `AddTenantScopedObjectPool<T>` overload accepting an explicit `Func<IServiceProvider, string> tenantIdResolver` and guarded the ambient overload against missing `TenantId` values.
-- **Connected configurable pooling policies:** `ObjectPool<T>` (and derived `DynamicObjectPool<T>` and `QueryableObjectPool<T>`) now actively consumes `PoolConfiguration<T>.PoolingPolicyType` (`Lifo`, `Fifo`, `Priority`, `LeastRecentlyUsed`, `RoundRobin`) via `PoolingPolicyFactory` while preserving the zero-overhead `ConcurrentStack<T>` fast path for default `Lifo`. Upgraded `LeastRecentlyUsedPolicy<T>` to deterministic O(1) ordering independent of system clock resolution.
 
 ### Fixed
 - **`DynamicObjectPool<T>.ReturnObject` / `ReturnObjectAsync`:** Changed from method hiding (`new`) to `virtual` / `override` so `using`, `await using`, and `IObjectPool<T>` dispatch invoke dynamic lifecycle hooks, validation, and eviction tracking.
