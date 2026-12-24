@@ -378,6 +378,109 @@ public class ScopedPoolTests
         Assert.Throws<ObjectDisposedException>(() =>
             manager.GetPoolForScope(PoolScope.FromTenant("tenant3")));
     }
+
+    [Theory]
+    [InlineData(ScopeResolutionStrategy.HttpContext)]
+    [InlineData(ScopeResolutionStrategy.DependencyInjection)]
+    public void ScopedPoolManager_UnsupportedResolutionStrategies_ThrowNotSupportedException(ScopeResolutionStrategy strategy)
+    {
+        var config = new ScopedPoolConfiguration { ResolutionStrategy = strategy };
+
+        var ex = Assert.Throws<NotSupportedException>(() =>
+            new ScopedPoolManager<Car>(
+                scope => new DynamicObjectPool<Car>(() => new Car(scope.Id, "Model")),
+                config));
+
+        Assert.Contains(strategy.ToString(), ex.Message);
+    }
+
+    [Theory]
+    [InlineData(ScopeResolutionStrategy.HttpContext)]
+    [InlineData(ScopeResolutionStrategy.DependencyInjection)]
+    public void ScopedPoolManager_MutatedToUnsupportedResolutionStrategy_ThrowsOnGetPool(ScopeResolutionStrategy strategy)
+    {
+        var config = new ScopedPoolConfiguration { ResolutionStrategy = ScopeResolutionStrategy.Ambient };
+        using var manager = new ScopedPoolManager<Car>(
+            scope => new DynamicObjectPool<Car>(() => new Car(scope.Id, "Model")),
+            config);
+
+        config.ResolutionStrategy = strategy;
+
+        Assert.Throws<NotSupportedException>(() => manager.GetPool());
+    }
+
+    [Fact]
+    public void ScopedPoolManager_CustomScopeResolverReturningNull_ThrowsInvalidOperationException()
+    {
+        using var manager = new ScopedPoolManager<Car>(
+            scope => new DynamicObjectPool<Car>(() => new Car(scope.Id, "Model")),
+            new ScopedPoolConfiguration
+            {
+                ResolutionStrategy = ScopeResolutionStrategy.Custom,
+                CustomScopeResolver = () => null!
+            });
+
+        Assert.Throws<InvalidOperationException>(() => manager.GetPool());
+    }
+
+    [Fact]
+    public void ServiceCollection_AddTenantScopedObjectPool_WithExplicitResolver_IsolatesTenantsAndRejectsMissingTenant()
+    {
+        string? activeTenant = "tenant-a";
+        var services = new ServiceCollection();
+        services.AddTenantScopedObjectPool<Car>(
+            (_, tenantId) => new Car($"tenant-{tenantId}", "Model"),
+            _ => activeTenant!);
+
+        using var provider = services.BuildServiceProvider();
+        var manager = provider.GetRequiredService<ScopedPoolManager<Car>>();
+
+        using (var leaseA = manager.GetObject())
+        {
+            Assert.Equal("tenant-tenant-a", leaseA.Unwrap().Make);
+        }
+
+        activeTenant = "tenant-b";
+        using (var leaseB = manager.GetObject())
+        {
+            Assert.Equal("tenant-tenant-b", leaseB.Unwrap().Make);
+        }
+
+        Assert.NotSame(
+            manager.GetPoolForScope(PoolScope.FromTenant("tenant-a")),
+            manager.GetPoolForScope(PoolScope.FromTenant("tenant-b")));
+
+        // Missing tenant ID must throw rather than silently sharing a default pool across tenants.
+        activeTenant = null;
+        Assert.Throws<InvalidOperationException>(() => manager.GetObject());
+    }
+
+    [Fact]
+    public void ServiceCollection_AddTenantScopedObjectPool_AmbientOverload_RequiresTenantScopeAndIsolatesTenants()
+    {
+        var services = new ServiceCollection();
+        services.AddTenantScopedObjectPool<Car>(
+            (_, tenantId) => new Car($"tenant-{tenantId}", "Model"));
+
+        using var provider = services.BuildServiceProvider();
+        var manager = provider.GetRequiredService<ScopedPoolManager<Car>>();
+
+        // Without an ambient tenant scope, must refuse to silently fall back to a shared "default" tenant.
+        Assert.Null(AmbientPoolScope.Current);
+        Assert.Throws<InvalidOperationException>(() => manager.GetObject());
+
+        using (AmbientPoolScope.BeginScope(PoolScope.FromTenant("alpha")))
+        {
+            using var lease = manager.GetObject();
+            Assert.Equal("tenant-alpha", lease.Unwrap().Make);
+        }
+
+        using (AmbientPoolScope.BeginScope(PoolScope.FromTenant("beta")))
+        {
+            using var lease = manager.GetObject();
+            Assert.Equal("tenant-beta", lease.Unwrap().Make);
+        }
+    }
 }
 
 public class DisposableCar(string make, string model) : Car(make, model), IDisposable

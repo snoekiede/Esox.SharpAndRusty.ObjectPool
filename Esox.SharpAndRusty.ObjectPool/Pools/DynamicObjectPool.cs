@@ -208,7 +208,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             _evictionManager = new EvictionManager<T>(Configuration.EvictionConfiguration, Logger);
 
             // Track initial objects
-            foreach (var obj in AvailableObjects)
+            foreach (var obj in EnumerateAvailableObjects())
             {
                 _evictionManager.TrackObject(obj);
             }
@@ -315,7 +315,7 @@ public class DynamicObjectPool<T> : ObjectPool<T>, IObjectPoolWarmer<T> where T 
             // Phase 1: Identify expired (or predicate-failed) candidates without popping items from AvailableObjects so
             // slow predicates or healthy checks never hide available objects from concurrent consumers.
             Dictionary<T, EvictionManager<T>.EvictionEvaluation>? expiredCandidates = null;
-            foreach (var candidate in AvailableObjects)
+            foreach (var candidate in EnumerateAvailableObjects())
             {
                 if (IsShuttingDownOrDisposed)
                 {

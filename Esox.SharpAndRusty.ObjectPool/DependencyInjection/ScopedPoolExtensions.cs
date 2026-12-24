@@ -52,19 +52,87 @@ public static class ScopedPoolExtensions
         }
 
         /// <summary>
-        /// Registers a scoped pool manager with per-tenant configuration
+        /// Registers a tenant-scoped pool manager using <see cref="ScopeResolutionStrategy.Ambient"/>.
+        /// Callers must establish a tenant scope via <see cref="AmbientPoolScope.BeginScope"/> (using
+        /// <see cref="PoolScope.FromTenant"/>) or pass an explicit tenant <see cref="PoolScope"/> to
+        /// <see cref="ScopedPoolManager{T}.GetPoolForScope"/> / <see cref="ScopedPoolManager{T}.GetObjectForScope"/>.
+        /// If a scope without a <see cref="PoolScope.TenantId"/> is used, an <see cref="InvalidOperationException"/>
+        /// is thrown rather than silently sharing a default pool across tenants.
         /// </summary>
         public IServiceCollection AddTenantScopedObjectPool<T>(Func<IServiceProvider, string, T> tenantFactory,
             Action<PoolConfiguration<T>>? configurePool = null) where T : class
         {
+            ArgumentNullException.ThrowIfNull(tenantFactory);
+
             return services.AddScopedObjectPool<T>(
-                (sp, scope) => tenantFactory(sp, scope.TenantId ?? "default"),
+                (sp, scope) =>
+                {
+                    if (string.IsNullOrWhiteSpace(scope.TenantId))
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot create a tenant-scoped resource for scope '{scope.Id}' because TenantId is not set. " +
+                            "Establish a tenant scope via AmbientPoolScope.BeginScope(PoolScope.FromTenant(tenantId)), " +
+                            "pass PoolScope.FromTenant(tenantId) explicitly, or use the AddTenantScopedObjectPool overload " +
+                            "that accepts a tenantIdResolver.");
+                    }
+
+                    return tenantFactory(sp, scope.TenantId);
+                },
                 configurePool,
                 config =>
                 {
-                    config.ResolutionStrategy = ScopeResolutionStrategy.HttpContext;
-                    config.TenantHeaderName = "X-Tenant-Id";
+                    config.ResolutionStrategy = ScopeResolutionStrategy.Ambient;
                 });
+        }
+
+        /// <summary>
+        /// Registers a tenant-scoped pool manager using an explicit <paramref name="tenantIdResolver"/>
+        /// (for example reading a tenant header or claim from <c>IHttpContextAccessor</c> in ASP.NET Core).
+        /// Throws <see cref="InvalidOperationException"/> if the resolver returns a null or whitespace tenant ID
+        /// so tenants can never silently share a default pool.
+        /// </summary>
+        public IServiceCollection AddTenantScopedObjectPool<T>(
+            Func<IServiceProvider, string, T> tenantFactory,
+            Func<IServiceProvider, string> tenantIdResolver,
+            Action<PoolConfiguration<T>>? configurePool = null) where T : class
+        {
+            ArgumentNullException.ThrowIfNull(tenantFactory);
+            ArgumentNullException.ThrowIfNull(tenantIdResolver);
+
+            var poolConfig = new PoolConfiguration<T>();
+            configurePool?.Invoke(poolConfig);
+
+            services.TryAddSingleton<ScopedPoolManager<T>>(sp =>
+            {
+                var scopingConfig = new ScopedPoolConfiguration
+                {
+                    ResolutionStrategy = ScopeResolutionStrategy.Custom,
+                    CustomScopeResolver = () =>
+                    {
+                        var tenantId = tenantIdResolver(sp);
+                        if (string.IsNullOrWhiteSpace(tenantId))
+                        {
+                            throw new InvalidOperationException(
+                                "Tenant ID resolver returned a null or empty tenant ID. " +
+                                "Refusing to fall back to a shared default scope.");
+                        }
+
+                        return PoolScope.FromTenant(tenantId);
+                    }
+                };
+
+                var logger = sp.GetService<ILogger<ScopedPoolManager<T>>>();
+
+                return new ScopedPoolManager<T>(
+                    scope => new DynamicObjectPool<T>(
+                        () => tenantFactory(sp, scope.TenantId!),
+                        poolConfig,
+                        sp.GetService<ILogger<ObjectPool<T>>>()),
+                    scopingConfig,
+                    logger);
+            });
+
+            return services;
         }
 
         /// <summary>

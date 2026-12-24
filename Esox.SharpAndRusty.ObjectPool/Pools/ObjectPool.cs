@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using Esox.SharpAndRusty.ObjectPool.Constants;
 using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Metrics;
+using Esox.SharpAndRusty.ObjectPool.Policies;
 using Esox.SharpAndRusty.Types;
 
 namespace Esox.SharpAndRusty.ObjectPool.Pools;
@@ -16,9 +17,16 @@ namespace Esox.SharpAndRusty.ObjectPool.Pools;
 public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposable, IAsyncDisposable where T : notnull
 {
     /// <summary>
-    /// A concurrent stack of available objects for efficient O(1) operations
+    /// A concurrent stack of available objects for efficient O(1) operations (used directly for default LIFO policy)
     /// </summary>
     protected ConcurrentStack<T> AvailableObjects;
+
+    /// <summary>
+    /// Optional non-LIFO pooling policy backing available object storage when configured via
+    /// <see cref="PoolConfiguration{T}.PoolingPolicyType"/>. <c>null</c> for default LIFO to preserve
+    /// the zero-overhead <see cref="ConcurrentStack{T}"/> fast path.
+    /// </summary>
+    private readonly IPoolingPolicy<T>? _poolingPolicy;
 
     /// <summary>
     /// A concurrent dictionary of active objects for efficient O(1) lookups
@@ -232,7 +240,32 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             }
         }
 
-        this.AvailableObjects = new ConcurrentStack<T>(collection);
+        if (this.Configuration.PoolingPolicyType != PoolingPolicyType.Lifo)
+        {
+            Func<T, int>? prioritySelector = this.Configuration.PrioritySelector switch
+            {
+                null => null,
+                Func<T, int> typed => typed,
+                Func<object, int> untyped => item => untyped(item),
+                var invalid => throw new ArgumentException(
+                    $"PrioritySelector must be of type Func<{typeof(T).Name}, int> or Func<object, int>, but was {invalid.GetType().Name}.",
+                    nameof(configuration))
+            };
+
+            this._poolingPolicy = PoolingPolicyFactory.Create<T>(
+                this.Configuration.PoolingPolicyType,
+                prioritySelector);
+            foreach (var item in collection)
+            {
+                this._poolingPolicy.Add(item);
+            }
+            this.AvailableObjects = new ConcurrentStack<T>();
+        }
+        else
+        {
+            this.AvailableObjects = new ConcurrentStack<T>(collection);
+        }
+
         this._availableCount = collection.Count;
         this._publishedAvailableCount = collection.Count;
 
@@ -295,10 +328,24 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
     }
 
     /// <summary>
-    /// Atomically pops an available object from <see cref="AvailableObjects"/> and updates the O(1) published counter.
+    /// Atomically pops an available object from the backing store (<see cref="AvailableObjects"/> or the
+    /// configured <see cref="IPoolingPolicy{T}"/>) and updates the O(1) published counter.
     /// </summary>
     protected bool TryPopAvailable(out T item)
     {
+        if (_poolingPolicy is not null)
+        {
+            if (_poolingPolicy.TryTake(out var taken) && taken is not null)
+            {
+                item = taken;
+                Interlocked.Decrement(ref _publishedAvailableCount);
+                return true;
+            }
+
+            item = default!;
+            return false;
+        }
+
         if (this.AvailableObjects.TryPop(out item!))
         {
             Interlocked.Decrement(ref _publishedAvailableCount);
@@ -310,18 +357,27 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
     /// <summary>
     /// Transitions a pool-owned reference-type resource to <see cref="ReferenceStateAvailable"/>,
-    /// pushes it onto <see cref="AvailableObjects"/>, and updates the O(1) published counter.
+    /// adds it to the backing store (<see cref="AvailableObjects"/> or the configured <see cref="IPoolingPolicy{T}"/>),
+    /// and updates the O(1) published counter.
     /// </summary>
     protected void PushAvailable(T item)
     {
         _ownedReferences?.TryUpdate(item, ReferenceStateAvailable, ReferenceStateInFlight);
-        this.AvailableObjects.Push(item);
+        if (_poolingPolicy is not null)
+        {
+            _poolingPolicy.Add(item);
+        }
+        else
+        {
+            this.AvailableObjects.Push(item);
+        }
+
         Interlocked.Increment(ref _publishedAvailableCount);
     }
 
     /// <summary>
     /// Restores a contiguous range of already-available items temporarily popped during a scan
-    /// back onto <see cref="AvailableObjects"/> and updates the O(1) published counter.
+    /// back into the backing store and updates the O(1) published counter.
     /// </summary>
     protected void PushAvailableRange(T[] items, int startIndex, int count)
     {
@@ -330,8 +386,28 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             return;
         }
 
-        this.AvailableObjects.PushRange(items, startIndex, count);
+        if (_poolingPolicy is not null)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                _poolingPolicy.Add(items[startIndex + i]);
+            }
+        }
+        else
+        {
+            this.AvailableObjects.PushRange(items, startIndex, count);
+        }
+
         Interlocked.Add(ref _publishedAvailableCount, count);
+    }
+
+    /// <summary>
+    /// Enumerates a point-in-time snapshot of currently available objects from either the configured
+    /// <see cref="IPoolingPolicy{T}"/> or <see cref="AvailableObjects"/>.
+    /// </summary>
+    protected IEnumerable<T> EnumerateAvailableObjects()
+    {
+        return _poolingPolicy is not null ? _poolingPolicy.GetAll() : this.AvailableObjects;
     }
 
     /// <summary>
