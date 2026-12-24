@@ -1,5 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
+using Esox.SharpAndRusty.ObjectPool.Tests.Fixtures;
 using Esox.SharpAndRusty.ObjectPool.Tests.Models;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -236,7 +237,7 @@ public class QueryableObjectPoolExtendedTests
             await pool.GetObjectAsync(c => c.Make == "Ford", cancellationToken: cts2.Token));
     }
 
-    [Fact]
+    [Fact(Timeout = 20_000)]
     public async Task TestQueryableAsyncEventualSuccess()
     {
         // Arrange - Create a pool with two cars
@@ -245,37 +246,32 @@ public class QueryableObjectPoolExtendedTests
                 new("Ford", "Focus"),
                 new("Ford", "Mustang")
             };
-        var pool = new QueryableObjectPool<Car>(initialObjects);
+        using var pool = new QueryableObjectPool<Car>(initialObjects);
 
         // Get the first object
         var obj = pool.GetObject();
+        Assert.True(obj.IsSuccess);
 
-        // Start tasks to get objects (will wait)
-        var getTask = Task.Run(async () => await pool.GetObjectAsync(TimeSpan.FromSeconds(5)));
+        // Start getting the second object (available immediately)
+        var result1 = await pool.GetObjectAsync(TimeSpan.FromSeconds(10));
+        Assert.True(result1.IsSuccess, result1.TryGetError(out var err1) ? err1.Message : "Expected success");
 
-        // Allow the getTask to complete by returning the first object
-        await Task.Delay(100);
+        // Now the pool is empty, start a query waiter deterministically
+        var queryTask = pool.GetObjectAsync(c => c.Make == "Ford", TimeSpan.FromSeconds(10));
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1);
+
+        // Return the first object so the waiting query can complete
         obj.Unwrap().Dispose();
-
-        // Wait for the first task to complete
-        var result1 = await getTask;
-
-        // Now the pool is empty again, start a task that uses a query
-        var queryTask = Task.Run(async () => await pool.GetObjectAsync(c => c.Make == "Ford", TimeSpan.FromSeconds(5)));
-
-        // Return the first result so the second task can complete
-        await Task.Delay(100);
-        result1.Unwrap().Dispose();
 
         // Get the result of the query task
         var result2 = await queryTask;
 
         // Assert
-        Assert.NotNull(result1);
-        Assert.NotNull(result2);
+        Assert.True(result2.IsSuccess, result2.TryGetError(out var err2) ? err2.Message : "Expected success");
         Assert.Equal("Ford", result2.Unwrap().Unwrap().Make);
 
         // Clean up
+        result1.Unwrap().Dispose();
         result2.Unwrap().Dispose();
     }
 
