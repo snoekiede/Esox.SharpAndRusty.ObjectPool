@@ -202,9 +202,18 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
             var waiter = EnqueueAvailabilityWaiter(registeredInterest);
 
-            contendedBefore = HasActiveScanContention();
-            var retryResult = TryGetObject(query, out poolModel);
-            sawScanContention = contendedBefore || HasActiveScanContention();
+            ExtendedResult<Unit, Error> retryResult;
+            try
+            {
+                contendedBefore = HasActiveScanContention();
+                retryResult = TryGetObject(query, out poolModel);
+                sawScanContention = contendedBefore || HasActiveScanContention();
+            }
+            catch
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                throw;
+            }
 
             if (retryResult.IsSuccess)
             {

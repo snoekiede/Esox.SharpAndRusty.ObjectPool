@@ -572,6 +572,43 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
+    [Fact(Timeout = 10_000)]
+    public async Task QueryablePool_PredicateThrowsDuringPostEnqueueRetry_CancelsWaiterAndRestoresItems()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var item = tracker.Create();
+        await using var pool = new QueryableObjectPool<InstrumentedPooledResource>([item]);
+
+        var invocation = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await pool.GetObjectAsync(
+                _ =>
+                {
+                    var call = Interlocked.Increment(ref invocation);
+                    // Call 1 (initial attempt): returns false -> enters wait loop and enqueues waiter.
+                    // Call 2 (post-enqueue retry): throws -> must cancel waiter registration and restore item.
+                    if (call == 2)
+                    {
+                        throw new InvalidOperationException("Retry predicate boom");
+                    }
+                    return false;
+                },
+                PoolTestSync.DefaultTimeout));
+
+        Assert.Equal(2, invocation);
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+
+        using (var lease = pool.GetObject(r => ReferenceEquals(r, item)).Unwrap())
+        {
+            Assert.Same(item, lease.Unwrap());
+        }
+
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
     private static void SetTimeProvider<T>(ObjectPool<T> pool, TimeProvider timeProvider) where T : notnull
     {
         var prop = typeof(ObjectPool<T>).GetProperty(

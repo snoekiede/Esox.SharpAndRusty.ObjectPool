@@ -951,9 +951,17 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
             var registeredInterest = GetWaiterInterest(lastError, sawScanContention);
             var waiter = _availabilityWaiters.Enqueue(registeredInterest);
 
-            contendedBefore = HasActiveScanContention();
-            poolModel = GetObject();
-            sawScanContention = contendedBefore || HasActiveScanContention();
+            try
+            {
+                contendedBefore = HasActiveScanContention();
+                poolModel = GetObject();
+                sawScanContention = contendedBefore || HasActiveScanContention();
+            }
+            catch
+            {
+                waiter.Cancel(forwardSignalIfAlreadyWoken: true);
+                throw;
+            }
 
             if (poolModel.IsSuccess)
             {
