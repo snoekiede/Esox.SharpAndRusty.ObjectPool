@@ -1,6 +1,10 @@
-﻿using Esox.SharpAndRusty.ObjectPool.Eviction;
+﻿using System.Diagnostics;
+using Esox.SharpAndRusty.ObjectPool.Eviction;
+using Esox.SharpAndRusty.ObjectPool.Lifecycle;
 using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
+using Esox.SharpAndRusty.ObjectPool.Warmup;
+using Esox.SharpAndRusty.ObjectPool.Tests.Fixtures;
 using Esox.SharpAndRusty.ObjectPool.Tests.Models;
 using Esox.SharpAndRusty.Extensions;
 
@@ -299,35 +303,78 @@ public class EvictionTests
         activeObj.Unwrap().Dispose();
     }
 
-    [Fact]
+    [Fact(Timeout = 10_000)]
     public async Task BackgroundEviction_WorksAutomatically()
     {
         // Arrange
-        var config = new PoolConfiguration<Car>
+        const int initialCount = 3;
+        var tracker = new InstrumentedResourceTracker();
+        var evictedCount = 0;
+        var allEvicted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
         {
             EvictionConfiguration = new EvictionConfiguration
             {
                 Policy = EvictionPolicy.TimeToLive,
-                TimeToLive = TimeSpan.FromMilliseconds(100),
-                EvictionInterval = TimeSpan.FromMilliseconds(50),
+                TimeToLive = TimeSpan.FromMilliseconds(50),
+                EvictionInterval = TimeSpan.FromMilliseconds(25),
                 EnableBackgroundEviction = true
+            },
+            LifecycleHooks = new LifecycleHooks<InstrumentedPooledResource>
+            {
+                OnEvict = (_, reason) =>
+                {
+                    Assert.Equal(EvictionReason.TimeToLive, reason);
+                    if (Interlocked.Increment(ref evictedCount) == initialCount)
+                    {
+                        allEvicted.TrySetResult();
+                    }
+                }
             }
         };
 
-        var pool = new DynamicObjectPool<Car>(() => new Car("Test", "Model"), config);
-        await pool.WarmUpAsync(3);
+        await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(tracker.Create, config);
+        var warmupResult = await pool.WarmUpAsync(initialCount);
+        Assert.True(warmupResult.IsSuccess);
+        var warmupStatus = pool.GetWarmupStatus();
+        Assert.Equal(WarmupState.Completed, warmupStatus.State);
+        Assert.Equal(initialCount, warmupStatus.ObjectsCreated);
+        Assert.Equal(initialCount, tracker.CreationCount);
 
-        // Wait for TTL + eviction interval
-        await Task.Delay(200);
+        // Act - Wait deterministically for background eviction to evict all expired resources
+        await allEvicted.Task.WaitAsync(PoolTestSync.DefaultTimeout);
 
-        // Act - Check stats (background eviction should have run)
-        var stats = pool.GetEvictionStatistics();
+        // Wait for PerformEvictionCheck to record run summary stats right after Phase 2 completes
+        var sw = Stopwatch.StartNew();
+        EvictionStatistics? stats;
+        while (true)
+        {
+            stats = pool.GetEvictionStatistics();
+            if (stats is { EvictionRuns: > 0, LastEvictionRun: not null })
+            {
+                break;
+            }
+
+            if (sw.Elapsed > PoolTestSync.DefaultTimeout)
+            {
+                throw new TimeoutException("Timed out waiting for background eviction run statistics to be recorded.");
+            }
+
+            await Task.Yield();
+        }
 
         // Assert
         Assert.NotNull(stats);
-        // Background eviction may or may not have run depending on timing
-        // Just verify we have stats tracking
         Assert.NotNull(stats.LastEvictionRun);
+        Assert.True(stats.EvictionRuns >= 1);
+        Assert.Equal(initialCount, stats.TotalEvictions);
+        Assert.Equal(initialCount, stats.TtlEvictions);
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
     }
 
     [Fact]
