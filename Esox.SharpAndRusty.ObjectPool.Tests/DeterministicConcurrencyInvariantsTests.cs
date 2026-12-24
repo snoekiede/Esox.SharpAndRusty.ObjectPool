@@ -375,30 +375,53 @@ public class DeterministicConcurrencyInvariantsTests
     [Fact(Timeout = 10_000)]
     public async Task WarmUpCancellationDuringFactoryExecution_RetiresBatchResourcesOnce()
     {
-        const int batchSize = 4;
-        using var allEntered = new CountdownEvent(batchSize);
-        using var releaseWorkers = new ManualResetEventSlim(false);
+        const int targetSize = 4;
+        var firstFactoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseFactory = new ManualResetEventSlim(false);
+        var inFlightFactories = 0;
         var tracker = new InstrumentedResourceTracker();
 
         var pool = new DynamicObjectPool<InstrumentedPooledResource>(() =>
         {
-            allEntered.Signal();
-            releaseWorkers.Wait(PoolTestSync.DefaultTimeout);
-            return tracker.Create();
+            Interlocked.Increment(ref inFlightFactories);
+            try
+            {
+                firstFactoryEntered.TrySetResult();
+                releaseFactory.Wait(PoolTestSync.DefaultTimeout);
+                return tracker.Create();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref inFlightFactories);
+            }
         }, new PoolConfiguration<InstrumentedPooledResource> { MaxPoolSize = 16 });
 
         using var cts = new CancellationTokenSource();
-        var warmupTask = pool.WarmUpAsync(batchSize, cts.Token);
+        var warmupTask = pool.WarmUpAsync(targetSize, cts.Token);
 
-        Assert.True(allEntered.Wait(PoolTestSync.DefaultTimeout));
-        await cts.CancelAsync();
-        releaseWorkers.Set();
+        try
+        {
+            await firstFactoryEntered.Task.WaitAsync(PoolTestSync.DefaultTimeout);
+            await cts.CancelAsync();
+        }
+        finally
+        {
+            releaseFactory.Set();
+        }
 
         var result = await warmupTask.WaitAsync(PoolTestSync.DefaultTimeout);
         Assert.True(result.IsFailure);
         Assert.Equal(WarmupState.Cancelled, pool.GetWarmupStatus().State);
         Assert.Equal(0, pool.AvailableObjectCount);
-        Assert.Equal(batchSize, tracker.CreationCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(0, Volatile.Read(ref inFlightFactories));
+        Assert.InRange(tracker.CreationCount, 1, targetSize);
+
+        // Verify no active or available capacity reservations were leaked by the cancelled warm-up.
+        var postCancel = pool.GetObject();
+        Assert.True(postCancel.IsSuccess);
+        postCancel.Unwrap().Dispose();
+        Assert.Equal(1, pool.AvailableObjectCount);
 
         await pool.DisposeAsync();
         tracker.AssertAllRetiredOnceAndValid();

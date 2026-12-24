@@ -111,29 +111,35 @@ public class WarmupHardeningTests
     [Fact]
     public async Task ConcurrentWarmUpCalls_RejectsOverlappingCallWithoutCorruptingStatus()
     {
-        using var enteredFactory = new ManualResetEventSlim(false);
+        var enteredFactory = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseFactory = new ManualResetEventSlim(false);
 
         await using var pool = new DynamicObjectPool<DisposableItem>(() =>
         {
-            enteredFactory.Set();
+            enteredFactory.TrySetResult();
             releaseFactory.Wait(TimeSpan.FromSeconds(5));
             return new DisposableItem();
         }, new PoolConfiguration<DisposableItem> { MaxPoolSize = 10 });
 
         var firstWarmup = pool.WarmUpAsync(4);
-        Assert.True(enteredFactory.Wait(TimeSpan.FromSeconds(5)));
+        try
+        {
+            await enteredFactory.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // While first is InProgress, status reflects InProgress and overlapping warm-up is rejected.
-        Assert.Equal(WarmupState.InProgress, pool.GetWarmupStatus().State);
+            // While first is InProgress, status reflects InProgress and overlapping warm-up is rejected.
+            Assert.Equal(WarmupState.InProgress, pool.GetWarmupStatus().State);
 
-        var secondWarmup = await pool.WarmUpAsync(4);
-        Assert.True(secondWarmup.IsFailure);
-        Assert.True(secondWarmup.TryGetError(out var err));
-        Assert.Equal(PoolErrorKind.WarmupInProgress, err.GetPoolErrorKind());
+            var secondWarmup = await pool.WarmUpAsync(4);
+            Assert.True(secondWarmup.IsFailure);
+            Assert.True(secondWarmup.TryGetError(out var err));
+            Assert.Equal(PoolErrorKind.WarmupInProgress, err.GetPoolErrorKind());
+        }
+        finally
+        {
+            releaseFactory.Set();
+        }
 
-        releaseFactory.Set();
-        var firstResult = await firstWarmup;
+        var firstResult = await firstWarmup.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(firstResult.IsSuccess);
         Assert.Equal(WarmupState.Completed, pool.GetWarmupStatus().State);
@@ -164,13 +170,13 @@ public class WarmupHardeningTests
     [Fact]
     public async Task CancellationDuringBatch_RetiresCreatedObjectsExactlyOnce()
     {
-        using var enteredBatch = new ManualResetEventSlim(false);
+        var enteredBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseBatch = new ManualResetEventSlim(false);
         var created = new ConcurrentBag<DisposableItem>();
 
         await using var pool = new DynamicObjectPool<DisposableItem>(() =>
         {
-            enteredBatch.Set();
+            enteredBatch.TrySetResult();
             releaseBatch.Wait(TimeSpan.FromSeconds(5));
             var item = new DisposableItem();
             created.Add(item);
@@ -180,11 +186,17 @@ public class WarmupHardeningTests
         using var cts = new CancellationTokenSource();
         var warmupTask = pool.WarmUpAsync(4, cts.Token);
 
-        Assert.True(enteredBatch.Wait(TimeSpan.FromSeconds(5)));
-        await cts.CancelAsync();
-        releaseBatch.Set();
+        try
+        {
+            await enteredBatch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await cts.CancelAsync();
+        }
+        finally
+        {
+            releaseBatch.Set();
+        }
 
-        var result = await warmupTask;
+        var result = await warmupTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(result.IsFailure);
         Assert.Equal(WarmupState.Cancelled, pool.GetWarmupStatus().State);
@@ -196,13 +208,13 @@ public class WarmupHardeningTests
     [Fact]
     public async Task ShutdownDuringWarmUp_RetiresAllCreatedObjectsOnceAndReturnsDisposed()
     {
-        using var enteredBatch = new ManualResetEventSlim(false);
+        var enteredBatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseBatch = new ManualResetEventSlim(false);
         var created = new ConcurrentBag<DisposableItem>();
 
         var pool = new DynamicObjectPool<DisposableItem>(() =>
         {
-            enteredBatch.Set();
+            enteredBatch.TrySetResult();
             releaseBatch.Wait(TimeSpan.FromSeconds(5));
             var item = new DisposableItem();
             created.Add(item);
@@ -210,13 +222,19 @@ public class WarmupHardeningTests
         }, new PoolConfiguration<DisposableItem> { MaxPoolSize = 20 });
 
         var warmupTask = pool.WarmUpAsync(4);
-        Assert.True(enteredBatch.Wait(TimeSpan.FromSeconds(5)));
+        Task disposeTask;
+        try
+        {
+            await enteredBatch.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            disposeTask = pool.DisposeAsync().AsTask();
+        }
+        finally
+        {
+            releaseBatch.Set();
+        }
 
-        var disposeTask = pool.DisposeAsync().AsTask();
-        releaseBatch.Set();
-
-        await disposeTask;
-        var result = await warmupTask;
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var result = await warmupTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(result.IsFailure);
         Assert.True(result.TryGetError(out var err));

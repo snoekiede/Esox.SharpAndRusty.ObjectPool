@@ -189,13 +189,13 @@ public class ShutdownLifecycleTests
     [Fact]
     public async Task ShutdownDuringWarmUp_CancelsWarmUpAndRetiresAllCreatedResourcesOnce()
     {
-        using var firstFactoryEntered = new ManualResetEventSlim(false);
+        var firstFactoryEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseFactory = new ManualResetEventSlim(false);
         var created = new ConcurrentBag<TrackedResource>();
 
         var pool = new DynamicObjectPool<TrackedResource>(() =>
         {
-            firstFactoryEntered.Set();
+            firstFactoryEntered.TrySetResult();
             releaseFactory.Wait(TimeSpan.FromSeconds(5));
             var r = new TrackedResource();
             created.Add(r);
@@ -204,14 +204,21 @@ public class ShutdownLifecycleTests
 
         var warmupTask = pool.WarmUpAsync(8);
 
-        Assert.True(firstFactoryEntered.Wait(TimeSpan.FromSeconds(5)));
+        Task disposeTask;
+        try
+        {
+            await firstFactoryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        // Initiate shutdown while warm-up batch is in flight.
-        var disposeTask = pool.DisposeAsync().AsTask();
-        releaseFactory.Set();
+            // Initiate shutdown while warm-up batch is in flight.
+            disposeTask = pool.DisposeAsync().AsTask();
+        }
+        finally
+        {
+            releaseFactory.Set();
+        }
 
-        await disposeTask;
-        var warmupResult = await warmupTask;
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var warmupResult = await warmupTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(warmupResult.IsFailure);
         Assert.True(warmupResult.TryGetError(out var error));
