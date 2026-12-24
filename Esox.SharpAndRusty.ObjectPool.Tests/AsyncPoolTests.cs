@@ -1,5 +1,6 @@
 ﻿using Esox.SharpAndRusty.ObjectPool.Models;
 using Esox.SharpAndRusty.ObjectPool.Pools;
+using Esox.SharpAndRusty.ObjectPool.Tests.Fixtures;
 using Esox.SharpAndRusty.Extensions;
 using Esox.SharpAndRusty.Types;
 
@@ -126,16 +127,17 @@ public class AsyncPoolTests
         };
         using var pool = new ObjectPool<int>([2, 1], config);
 
-        var first = pool.GetObject().Unwrap(); // pops 1 (top of stack)
-        var waitTask = pool.GetObjectAsync(TimeSpan.FromSeconds(5));
+        using var first = pool.GetObject().Unwrap(); // pops 1 (top of stack)
+        var waitTask = pool.GetObjectAsync(TimeSpan.FromSeconds(30));
+        Assert.False(waitTask.IsCompleted);
+        Assert.Equal(1, PoolTestSync.GetPendingWaiterCount(pool));
 
-        await Task.Delay(20);
-        first.Dispose(); // fails validation, discards 1, frees active slot -> should wake waiter for 2
+        var returnResult = pool.ReturnObject(first);
+        Assert.True(returnResult.TryGetError(out var error));
+        Assert.Equal(PoolErrorKind.ValidationFailed, error.GetPoolErrorKind());
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
 
-        var completed = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(2)));
-        Assert.Same(waitTask, completed);
-
-        var secondResult = await waitTask;
+        var secondResult = await waitTask.WaitAsync(PoolTestSync.DefaultTimeout);
         Assert.True(secondResult.IsSuccess);
         using var second = secondResult.Unwrap();
         Assert.Equal(2, second.Unwrap());

@@ -61,11 +61,11 @@ public class AdversarialConcurrencyAndOwnershipTests
             var activeNow = 0;
             var peakActive = 0;
             var succeeded = 0;
-            using var gate = new ManualResetEventSlim(false);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var tasks = Enumerable.Range(0, totalAcquisitions).Select(_ => Task.Run(() =>
+            var tasks = Enumerable.Range(0, totalAcquisitions).Select(_ => Task.Run(async () =>
             {
-                gate.Wait();
+                await gate.Task.ConfigureAwait(false);
                 var result = pool.GetObject();
                 if (result.IsSuccess)
                 {
@@ -78,7 +78,7 @@ public class AdversarialConcurrencyAndOwnershipTests
                 }
             })).ToArray();
 
-            gate.Set();
+            gate.SetResult();
             await Task.WhenAll(tasks);
 
             Assert.True(succeeded > 0);

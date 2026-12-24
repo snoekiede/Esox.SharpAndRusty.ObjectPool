@@ -14,6 +14,11 @@ public class PostNotificationCancellationTests
 {
     private static void SetAfterSignalledHook<T>(ObjectPool<T> pool, Action? hook) where T : notnull
     {
+        SetAfterSignalledTimeoutHook(pool, hook is null ? null : _ => hook());
+    }
+
+    private static void SetAfterSignalledTimeoutHook<T>(ObjectPool<T> pool, Action<CancellationTokenSource>? hook) where T : notnull
+    {
         var prop = typeof(ObjectPool<T>).GetProperty(
             "OnAfterWaiterSignalledForTesting",
             BindingFlags.Instance | BindingFlags.NonPublic);
@@ -170,19 +175,17 @@ public class PostNotificationCancellationTests
         await using var pool = new ObjectPool<InstrumentedPooledResource>([resource]);
 
         var firstSignalled = 0;
-        SetAfterSignalledHook(pool, () =>
+        SetAfterSignalledTimeoutHook(pool, timeoutCts =>
         {
             if (Interlocked.Exchange(ref firstSignalled, 1) == 0)
             {
-                // Hold the first waiter past its 150ms timeout after receiving notification,
-                // guaranteeing timeoutCts.IsCancellationRequested is true before GetObject().
-                Thread.Sleep(220);
+                timeoutCts.Cancel();
             }
         });
 
         var holder = pool.GetObject().Unwrap();
 
-        var shortTimeoutWaiter = pool.GetObjectAsync(TimeSpan.FromMilliseconds(150));
+        var shortTimeoutWaiter = pool.GetObjectAsync(TimeSpan.FromSeconds(30));
         await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
 
         var longTimeoutWaiter = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
@@ -369,40 +372,39 @@ public class PostNotificationCancellationTests
         tracker.AssertAllRetiredOnceAndValid();
     }
 
-    [Fact(Timeout = 10_000)]
+    [Fact(Timeout = 20_000)]
     public async Task ConcurrentSyncConsumerStealingNotifiedResource_WaiterReenqueuesAndSucceedsOnNextReturn()
     {
         var tracker = new InstrumentedResourceTracker();
         var resource = tracker.Create();
         await using var pool = new ObjectPool<InstrumentedPooledResource>([resource]);
 
-        PoolModel<InstrumentedPooledResource>? stolenLease = null;
+        var stolen = new TaskCompletionSource<Types.ExtendedResult<PoolModel<InstrumentedPooledResource>, Types.Error>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         var stoleOnce = 0;
         SetAfterSignalledHook(pool, () =>
         {
             if (Interlocked.Exchange(ref stoleOnce, 1) == 0)
             {
-                // Synchronous consumer steals the resource right after waiter receives notification.
-                var stealRes = pool.GetObject();
-                if (stealRes.IsSuccess)
-                {
-                    stolenLease = stealRes.Unwrap();
-                }
+                stolen.TrySetResult(pool.GetObject());
             }
         });
 
-        var holder = pool.GetObject().Unwrap();
-        var waiterTask = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+        using var holder = pool.GetObject().Unwrap();
+        var waiterTask = pool.GetObjectAsync(TimeSpan.FromSeconds(30));
         await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
 
         holder.Dispose();
 
-        // Wait until waiter re-enqueues after sync consumer stole the resource.
-        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
-        Assert.NotNull(stolenLease);
+        var stealResult = await stolen.Task.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.True(stealResult.IsSuccess);
+        using var stolenLease = stealResult.Unwrap();
+        Assert.Same(resource, stolenLease.Unwrap());
 
-        // Return stolen resource -> waiter wakes again and succeeds!
-        stolenLease!.Dispose();
+        // Confirm that the notified waiter re-enqueued while the stolen resource is still held.
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+        Assert.False(waiterTask.IsCompleted);
+        stolenLease.Dispose();
 
         var waiterRes = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
         Assert.True(waiterRes.IsSuccess);

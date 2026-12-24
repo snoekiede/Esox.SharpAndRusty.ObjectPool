@@ -177,7 +177,7 @@ public static class PoolTestSync
             {
                 throw new TimeoutException($"Expected at least {expectedCount} pending waiters, observed {GetPendingWaiterCount(pool)}.");
             }
-            await Task.Yield();
+            await Task.Delay(1);
         }
     }
 }

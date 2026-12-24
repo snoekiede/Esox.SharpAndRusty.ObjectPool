@@ -340,6 +340,13 @@ public class EvictionExceptionSafetyTests
     {
         var tracker = new InstrumentedResourceTracker();
         var shouldThrow = 1;
+        var factoryInvocations = 0;
+
+        InstrumentedPooledResource Factory()
+        {
+            Interlocked.Increment(ref factoryInvocations);
+            return tracker.Create();
+        }
 
         var config = new PoolConfiguration<InstrumentedPooledResource>
         {
@@ -362,7 +369,7 @@ public class EvictionExceptionSafetyTests
         };
 
         await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
-            tracker.Create, [tracker.Create(), tracker.Create()], config);
+            Factory, [tracker.Create(), tracker.Create()], config);
 
         // Both initial items fail eviction predicate on acquire -> retired once, capacity rolled back each time.
         for (var i = 0; i < 2; i++)
@@ -375,23 +382,35 @@ public class EvictionExceptionSafetyTests
         }
 
         Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, Volatile.Read(ref factoryInvocations));
+        Assert.All(tracker.Created, r => Assert.Equal(1, r.TotalDisposeCount));
 
         // Now verify a pending async waiter is woken when a holding acquisition releases capacity after EvictionFailure.
         Volatile.Write(ref shouldThrow, 0);
         var holder = pool.GetObject().Unwrap(); // creates fresh item via factory, occupies MaxActiveObjects = 1
+        Assert.Equal(1, Volatile.Read(ref factoryInvocations));
+        Assert.Equal(1, pool.Statistics.CurrentActiveObjects);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var waiterTask = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
         await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
 
-        // Return holder, then re-enable throw on next sync acquire while waiter competes.
+        // Return holder so the newly created item is published before signalling the pending waiter.
         holder.Dispose();
 
         var waiterResult = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
-        Assert.True(waiterResult.IsSuccess);
+        sw.Stop();
+        Assert.True(
+            waiterResult.IsSuccess,
+            FormatFailureDiagnostics(waiterResult, pool, tracker, Volatile.Read(ref factoryInvocations), sw.Elapsed));
+
         using (var lease = waiterResult.Unwrap())
         {
             Assert.False(lease.Unwrap().IsDisposed);
         }
 
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.AvailableObjectCount);
         Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
         await pool.DisposeAsync();
         tracker.AssertAllRetiredOnceAndValid();
@@ -524,5 +543,403 @@ public class EvictionExceptionSafetyTests
         Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
         await pool.DisposeAsync();
         tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task MultipleWaitersFollowingPredicateFailures_AllAcquireWithoutCapacityLeak()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var shouldThrow = 1;
+        var factoryCalls = 0;
+
+        InstrumentedPooledResource Factory()
+        {
+            Interlocked.Increment(ref factoryCalls);
+            return tracker.Create();
+        }
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxPoolSize = 3,
+            MaxActiveObjects = 1,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (_, _) =>
+                    Volatile.Read(ref shouldThrow) == 1
+                        ? throw new InvalidOperationException("Predicate fault")
+                        : false
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            Factory, [tracker.Create(), tracker.Create(), tracker.Create()], config);
+
+        // Exhaust all 3 initial items via eviction predicate failures.
+        for (var i = 0; i < 3; i++)
+        {
+            var fail = pool.GetObject();
+            Assert.True(fail.IsFailure);
+            Assert.Equal(PoolErrorKind.EvictionFailure, fail.TryGetError(out var e) ? e.GetPoolErrorKind() : null);
+        }
+
+        Assert.Equal(0, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+
+        // Create a single active lease, enqueue 3 waiters, and verify sequential hand-off without leaks.
+        Volatile.Write(ref shouldThrow, 0);
+        var holder = pool.GetObject().Unwrap();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var waiter1 = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+        var waiter2 = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+        var waiter3 = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 3, PoolTestSync.DefaultTimeout);
+
+        holder.Dispose();
+
+        var completedCount = 0;
+        var remaining = new List<Task<Esox.SharpAndRusty.Types.ExtendedResult<PoolModel<InstrumentedPooledResource>, Esox.SharpAndRusty.Types.Error>>>
+        {
+            waiter1, waiter2, waiter3
+        };
+
+        while (remaining.Count > 0)
+        {
+            var finished = await Task.WhenAny(remaining).WaitAsync(PoolTestSync.DefaultTimeout);
+            remaining.Remove(finished);
+            var res = await finished;
+            Assert.True(res.IsSuccess, FormatFailureDiagnostics(res, pool, tracker, Volatile.Read(ref factoryCalls), sw.Elapsed));
+            using var lease = res.Unwrap();
+            Assert.False(lease.Unwrap().IsDisposed);
+            completedCount++;
+        }
+
+        Assert.Equal(3, completedCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task PredicateFailureWhileHealthyResourcesRemainAvailable_RetiresFaultingAndPreservesHealthy()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var healthy = tracker.Create();
+        var faulting = tracker.Create();
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxPoolSize = 2,
+            MaxActiveObjects = 2,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) =>
+                    ReferenceEquals(obj, faulting)
+                        ? throw new InvalidOperationException("Faulting item")
+                        : false
+            }
+        };
+
+        // Stack order: bottom = healthy, top = faulting
+        await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            tracker.Create, [healthy, faulting], config);
+
+        var first = pool.GetObject();
+        Assert.True(first.IsFailure);
+        Assert.Equal(PoolErrorKind.EvictionFailure, first.TryGetError(out var e) ? e.GetPoolErrorKind() : null);
+        Assert.Equal(1, faulting.TotalDisposeCount);
+        Assert.Equal(0, healthy.TotalDisposeCount);
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+
+        var second = pool.GetObject();
+        Assert.True(second.IsSuccess);
+        using (var lease = second.Unwrap())
+        {
+            Assert.Same(healthy, lease.Unwrap());
+        }
+
+        Assert.Equal(1, pool.AvailableObjectCount);
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task PredicateFailureDuringConcurrentReturn_PreservesReturnedResourceAndSignalsWaiter()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var faulting = tracker.Create();
+        var heldInitial = tracker.Create();
+        var enteredPredicate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var allowThrow = new ManualResetEventSlim(false);
+        var factoryCalls = 0;
+
+        InstrumentedPooledResource Factory()
+        {
+            Interlocked.Increment(ref factoryCalls);
+            return tracker.Create();
+        }
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxPoolSize = 2,
+            MaxActiveObjects = 2,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) =>
+                {
+                    if (ReferenceEquals(obj, faulting))
+                    {
+                        enteredPredicate.TrySetResult();
+                        allowThrow.Wait(PoolTestSync.DefaultTimeout);
+                        throw new InvalidOperationException("Concurrent predicate boom");
+                    }
+                    return false;
+                }
+            }
+        };
+
+        // Stack order: bottom = faulting, top = heldInitial
+        await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            Factory, [faulting, heldInitial], config);
+
+        // Acquire heldInitial (occupies slot 1 of 2).
+        var heldLease = pool.GetObject().Unwrap();
+        Assert.Same(heldInitial, heldLease.Unwrap());
+
+        // Start second acquisition (occupies slot 2 of 2) which pops faulting and pauses in predicate.
+        var failingAcquireTask = Task.Factory.StartNew(() => pool.GetObject(), TaskCreationOptions.LongRunning);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Task<Esox.SharpAndRusty.Types.ExtendedResult<PoolModel<InstrumentedPooledResource>, Esox.SharpAndRusty.Types.Error>> waiterTask;
+        try
+        {
+            await enteredPredicate.Task.WaitAsync(PoolTestSync.DefaultTimeout);
+
+            // Both active slots are now occupied -> async waiter blocks on CapacityReached.
+            waiterTask = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+            await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+
+            // Return heldLease concurrently while failingAcquireTask is about to throw in predicate.
+            heldLease.Dispose();
+        }
+        finally
+        {
+            allowThrow.Set();
+        }
+
+        var failRes = await failingAcquireTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        Assert.True(failRes.IsFailure);
+        Assert.Equal(PoolErrorKind.EvictionFailure, failRes.TryGetError(out var e) ? e.GetPoolErrorKind() : null);
+
+        var waiterRes = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        sw.Stop();
+        Assert.True(waiterRes.IsSuccess, FormatFailureDiagnostics(waiterRes, pool, tracker, Volatile.Read(ref factoryCalls), sw.Elapsed));
+
+        using (var lease = waiterRes.Unwrap())
+        {
+            Assert.Same(heldInitial, lease.Unwrap());
+        }
+
+        Assert.Equal(1, faulting.TotalDisposeCount);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task PredicateFailureFollowedByFactoryFailureAndRecovery_PreservesCapacityAndCircuitBreaker()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var failFactory = 1;
+        var factoryCalls = 0;
+
+        InstrumentedPooledResource Factory()
+        {
+            Interlocked.Increment(ref factoryCalls);
+            if (Volatile.Read(ref failFactory) == 1)
+            {
+                throw new InvalidOperationException("Transient factory outage");
+            }
+            return tracker.Create();
+        }
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxPoolSize = 2,
+            MaxActiveObjects = 1,
+            CircuitBreakerConfiguration = new CircuitBreakerConfiguration
+            {
+                FailureThreshold = 2,
+                SuccessThreshold = 1,
+                OpenDuration = TimeSpan.FromMilliseconds(200)
+            },
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (obj, _) =>
+                    Volatile.Read(ref factoryCalls) == 0
+                        ? throw new InvalidOperationException("Initial predicate boom")
+                        : false
+            }
+        };
+
+        await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+            Factory, [tracker.Create(), tracker.Create()], config);
+
+        // 2 eviction predicate failures must NOT trip circuit breaker (FailureThreshold = 2).
+        for (var i = 0; i < 2; i++)
+        {
+            var r = pool.GetObject();
+            Assert.True(r.IsFailure);
+            Assert.Equal(PoolErrorKind.EvictionFailure, r.TryGetError(out var e) ? e.GetPoolErrorKind() : null);
+        }
+
+        Assert.Equal(CircuitState.Closed, pool.GetCircuitBreakerStatistics()?.State);
+        Assert.Equal(0, pool.GetCircuitBreakerStatistics()?.FailedOperations);
+
+        // Now 1 factory failure (below threshold of 2) must roll back capacity cleanly.
+        var factoryFail = pool.GetObject();
+        Assert.True(factoryFail.IsFailure);
+        Assert.Equal(PoolErrorKind.FactoryFailure, factoryFail.TryGetError(out var fe) ? fe.GetPoolErrorKind() : null);
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(CircuitState.Closed, pool.GetCircuitBreakerStatistics()?.State);
+
+        // Recover factory and verify immediate acquisition + async hand-off.
+        Volatile.Write(ref failFactory, 0);
+        var holder = pool.GetObject().Unwrap();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var waiterTask = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+        await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+
+        holder.Dispose();
+
+        var waiterRes = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
+        sw.Stop();
+        Assert.True(waiterRes.IsSuccess, FormatFailureDiagnostics(waiterRes, pool, tracker, Volatile.Read(ref factoryCalls), sw.Elapsed));
+        waiterRes.Unwrap().Dispose();
+
+        Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+        Assert.Equal(1, pool.AvailableObjectCount);
+        Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        await pool.DisposeAsync();
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    [Fact(Timeout = 10_000)]
+    public async Task RepeatedPredicateFailuresUnderThreadPoolContention_MaintainsInvariantsAndSignalsWaiters()
+    {
+        var tracker = new InstrumentedResourceTracker();
+        var shouldThrow = 1;
+        var factoryCalls = 0;
+
+        InstrumentedPooledResource Factory()
+        {
+            Interlocked.Increment(ref factoryCalls);
+            return tracker.Create();
+        }
+
+        var config = new PoolConfiguration<InstrumentedPooledResource>
+        {
+            MaxPoolSize = 4,
+            MaxActiveObjects = 1,
+            EvictionConfiguration = new EvictionConfiguration
+            {
+                Policy = EvictionPolicy.TimeToLive,
+                TimeToLive = TimeSpan.FromHours(1),
+                EnableBackgroundEviction = false,
+                CustomEvictionPredicate = (_, _) =>
+                    Volatile.Read(ref shouldThrow) == 1
+                        ? throw new InvalidOperationException("Contended predicate failure")
+                        : false
+            }
+        };
+
+        // Light background ThreadPool noise to verify signalling holds under contention.
+        using var noiseCts = new CancellationTokenSource();
+        var noiseTasks = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            while (!noiseCts.IsCancellationRequested)
+            {
+                await Task.Yield();
+            }
+        })).ToArray();
+
+        try
+        {
+            await using var pool = new DynamicObjectPool<InstrumentedPooledResource>(
+                Factory, [tracker.Create(), tracker.Create()], config);
+
+            for (var round = 0; round < 5; round++)
+            {
+                Volatile.Write(ref shouldThrow, 1);
+                while (pool.AvailableObjectCount > 0)
+                {
+                    var fail = pool.GetObject();
+                    Assert.True(fail.IsFailure);
+                    Assert.Equal(PoolErrorKind.EvictionFailure, fail.TryGetError(out var e) ? e.GetPoolErrorKind() : null);
+                }
+
+                Volatile.Write(ref shouldThrow, 0);
+                var holder = pool.GetObject().Unwrap();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var waiterTask = pool.GetObjectAsync(PoolTestSync.DefaultTimeout);
+                await PoolTestSync.WaitUntilWaiterCountAsync(pool, 1, PoolTestSync.DefaultTimeout);
+
+                holder.Dispose();
+
+                var waiterRes = await waiterTask.WaitAsync(PoolTestSync.DefaultTimeout);
+                sw.Stop();
+                Assert.True(
+                    waiterRes.IsSuccess,
+                    $"Round {round}: {FormatFailureDiagnostics(waiterRes, pool, tracker, Volatile.Read(ref factoryCalls), sw.Elapsed)}");
+                waiterRes.Unwrap().Dispose();
+            }
+
+            Assert.Equal(0, pool.Statistics.CurrentActiveObjects);
+            Assert.Equal(0, PoolTestSync.GetPendingWaiterCount(pool));
+        }
+        finally
+        {
+            await noiseCts.CancelAsync();
+            await Task.WhenAll(noiseTasks);
+        }
+
+        tracker.AssertAllRetiredOnceAndValid();
+    }
+
+    private static string FormatFailureDiagnostics(
+        Esox.SharpAndRusty.Types.ExtendedResult<PoolModel<InstrumentedPooledResource>, Esox.SharpAndRusty.Types.Error> result,
+        ObjectPool<InstrumentedPooledResource> pool,
+        InstrumentedResourceTracker tracker,
+        int factoryInvocations,
+        TimeSpan elapsed)
+    {
+        var hasError = result.TryGetError(out var err) && err is not null;
+        var kind = hasError && err!.TryGetPoolErrorKind(out var k) ? k.ToString() : "None";
+        var message = hasError ? err!.Message : "(no error)";
+        var disposedCount = tracker.Created.Count(r => r.IsDisposed);
+        var totalDisposals = tracker.Created.Sum(r => r.TotalDisposeCount);
+
+        return $"Expected success but failed with PoolErrorKind={kind}, Message='{message}', " +
+               $"ActiveLeases={pool.Statistics.CurrentActiveObjects}, Available={pool.AvailableObjectCount}, " +
+               $"PendingWaiters={PoolTestSync.GetPendingWaiterCount(pool)}, FactoryInvocations={factoryInvocations}, " +
+               $"Created={tracker.CreationCount}, DisposedResources={disposedCount}, TotalDisposals={totalDisposals}, " +
+               $"ElapsedMs={elapsed.TotalMilliseconds:F1}";
     }
 }

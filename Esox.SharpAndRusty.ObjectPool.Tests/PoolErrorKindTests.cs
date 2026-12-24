@@ -118,24 +118,29 @@ public class PoolErrorKindTests
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"Expected immediate return on factory failure, but took {sw.Elapsed}.");
     }
 
-    [Fact]
-    public async Task GetObjectAsync_WhenExhaustedOrAtCapacity_StillWaitsAndSucceedsOnReturn()
+    [Theory]
+    [InlineData(false, PoolErrorKind.Exhausted)]
+    [InlineData(true, PoolErrorKind.CapacityReached)]
+    public async Task GetObjectAsync_WhenExhaustedOrAtCapacity_StillWaitsAndSucceedsOnReturn(
+        bool atCapacity, PoolErrorKind expectedError)
     {
         var config = new PoolConfiguration<int>
         {
             MaxPoolSize = 2,
-            MaxActiveObjects = 1
+            MaxActiveObjects = atCapacity ? 1 : 2
         };
-        await using var pool = new ObjectPool<int>([1, 2], config);
+        await using var pool = new ObjectPool<int>(atCapacity ? [1, 2] : [1], config);
 
-        var held = pool.GetObject().Unwrap();
-        var waitTask = pool.GetObjectAsync(timeout: TimeSpan.FromSeconds(2));
+        using var held = pool.GetObject().Unwrap();
+        var unavailable = pool.GetObject();
+        Assert.True(unavailable.TryGetError(out var error));
+        Assert.Equal(expectedError, error.GetPoolErrorKind());
 
-        await Task.Delay(30);
+        var waitTask = pool.GetObjectAsync(timeout: TimeSpan.FromSeconds(30));
         Assert.False(waitTask.IsCompleted);
 
         held.Dispose();
-        var acquired = await waitTask;
+        var acquired = await waitTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(acquired.IsSuccess);
         acquired.Unwrap().Dispose();
     }

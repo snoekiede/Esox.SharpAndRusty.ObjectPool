@@ -255,7 +255,7 @@ public class QueryableObjectPool<T> : ObjectPool<T>, IQueryableObjectPool<T> whe
                 return PoolErrorExtensions.QueryablePoolDisposedError;
             }
 
-            OnAfterWaiterSignalledForTesting?.Invoke();
+            OnAfterWaiterSignalledForTesting?.Invoke(timeoutCts);
 
             if (cancellationToken.IsCancellationRequested)
             {

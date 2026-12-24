@@ -47,9 +47,10 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
 
     /// <summary>
     /// Optional internal test seam invoked immediately after a waiter receives a successful notification
-    /// and before post-notification cancellation/timeout checks and acquisition. Always <c>null</c> in production.
+    /// and before post-notification cancellation/timeout checks and acquisition. Receives the linked timeout
+    /// source so tests can trigger the timeout path deterministically. Always <c>null</c> in production.
     /// </summary>
-    internal Action? OnAfterWaiterSignalledForTesting { get; set; }
+    internal Action<CancellationTokenSource>? OnAfterWaiterSignalledForTesting { get; set; }
 
     /// <summary>
     /// Reference-type ownership states tracked in <see cref="_ownedReferences"/>:
@@ -983,7 +984,7 @@ public class ObjectPool<T> : IObjectPool<T>, IPoolHealth, IPoolMetrics, IDisposa
                 return ExtendedResult<PoolModel<T>, Error>.Err(PoolErrorExtensions.PoolDisposedError);
             }
 
-            OnAfterWaiterSignalledForTesting?.Invoke();
+            OnAfterWaiterSignalledForTesting?.Invoke(timeoutCts);
 
             // Post-notification cancellation or timeout: forward unicast signal before exiting so
             // other waiting consumers are not starved.
