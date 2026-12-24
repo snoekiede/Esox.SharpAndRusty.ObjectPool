@@ -53,6 +53,8 @@ public class ScopedPoolManager<T> : IDisposable where T : class
         _configuration = configuration ?? new ScopedPoolConfiguration();
         _logger = logger;
 
+        ValidateResolutionStrategy(_configuration.ResolutionStrategy);
+
         if (_configuration.EnableAutomaticCleanup)
         {
             _cleanupTimer = new Timer(
@@ -294,14 +296,27 @@ public class ScopedPoolManager<T> : IDisposable where T : class
     /// </summary>
     private PoolScope ResolveCurrentScope()
     {
+        ValidateResolutionStrategy(_configuration.ResolutionStrategy);
+
         return _configuration.ResolutionStrategy switch
         {
             ScopeResolutionStrategy.Ambient => ResolveAmbientScope(),
             ScopeResolutionStrategy.Custom => ResolveCustomScope(),
-            ScopeResolutionStrategy.DependencyInjection => ResolveDIScope(),
-            ScopeResolutionStrategy.HttpContext => ResolveHttpContextScope(),
-            _ => throw new NotSupportedException($"Resolution strategy {_configuration.ResolutionStrategy} is not supported")
+            _ => throw new NotSupportedException($"Resolution strategy {_configuration.ResolutionStrategy} is not supported.")
         };
+    }
+
+    private static void ValidateResolutionStrategy(ScopeResolutionStrategy strategy)
+    {
+        if (strategy is ScopeResolutionStrategy.HttpContext or ScopeResolutionStrategy.DependencyInjection)
+        {
+            throw new NotSupportedException(
+                $"ScopeResolutionStrategy.{strategy} is not supported by the core Esox.SharpAndRusty.ObjectPool package " +
+                "(which has no ASP.NET Core dependency). To preserve strict tenant isolation, use ScopeResolutionStrategy.Custom " +
+                "with a CustomScopeResolver (for example reading from IHttpContextAccessor in ASP.NET Core), " +
+                "use ScopeResolutionStrategy.Ambient with AmbientPoolScope.BeginScope(...), " +
+                "or pass an explicit PoolScope to GetPoolForScope/GetObjectForScope.");
+        }
     }
 
     private PoolScope ResolveAmbientScope()
@@ -321,21 +336,14 @@ public class ScopedPoolManager<T> : IDisposable where T : class
         {
             throw new InvalidOperationException("Custom scope resolver not configured");
         }
-        return _configuration.CustomScopeResolver();
-    }
 
-    private PoolScope ResolveDIScope()
-    {
-        // This would typically use IHttpContextAccessor or similar
-        // For now, fall back to ambient
-        return ResolveAmbientScope();
-    }
+        var scope = _configuration.CustomScopeResolver();
+        if (scope is null)
+        {
+            throw new InvalidOperationException("Custom scope resolver returned null.");
+        }
 
-    private PoolScope ResolveHttpContextScope()
-    {
-        // This would typically use IHttpContextAccessor
-        // For now, fall back to ambient
-        return ResolveAmbientScope();
+        return scope;
     }
 
     /// <summary>

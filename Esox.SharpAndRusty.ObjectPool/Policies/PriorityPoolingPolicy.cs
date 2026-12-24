@@ -26,7 +26,7 @@ public class PriorityPoolingPolicy<T> : IPoolingPolicy<T> where T : notnull
     public string PolicyName => "Priority";
 
     /// <inheritdoc/>
-    public int Count => _count;
+    public int Count => Volatile.Read(ref _count);
 
     /// <inheritdoc/>
     public void Add(T item)

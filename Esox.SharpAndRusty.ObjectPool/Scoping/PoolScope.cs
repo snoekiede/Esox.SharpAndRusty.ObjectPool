@@ -150,22 +150,27 @@ public class PoolScope : IEquatable<PoolScope>
 public enum ScopeResolutionStrategy
 {
     /// <summary>
-    /// Resolve scope from HTTP context (tenant from header/claim)
+    /// Resolve scope from HTTP context (tenant from header/claim).
+    /// Not implemented in the core <c>Esox.SharpAndRusty.ObjectPool</c> package to avoid an ASP.NET Core dependency;
+    /// configuring this strategy throws <see cref="NotSupportedException"/>. Use <see cref="Custom"/> with a
+    /// resolver backed by <c>IHttpContextAccessor</c> or use <see cref="Ambient"/>.
     /// </summary>
     HttpContext,
 
     /// <summary>
-    /// Resolve scope from ambient context (AsyncLocal)
+    /// Resolve scope from ambient context (<see cref="AmbientPoolScope"/> / <see cref="AsyncLocal{T}"/>).
     /// </summary>
     Ambient,
 
     /// <summary>
-    /// Resolve scope from dependency injection scope
+    /// Resolve scope from a dependency injection scope.
+    /// Not implemented in the core <c>Esox.SharpAndRusty.ObjectPool</c> package;
+    /// configuring this strategy throws <see cref="NotSupportedException"/>. Use <see cref="Custom"/> or <see cref="Ambient"/>.
     /// </summary>
     DependencyInjection,
 
     /// <summary>
-    /// Custom resolution logic
+    /// Custom resolution logic supplied via <see cref="ScopedPoolConfiguration.CustomScopeResolver"/>.
     /// </summary>
     Custom
 }
@@ -176,9 +181,9 @@ public enum ScopeResolutionStrategy
 public class ScopedPoolConfiguration
 {
     /// <summary>
-    /// Strategy for resolving the current scope
+    /// Strategy for resolving the current scope. Defaults to <see cref="ScopeResolutionStrategy.Ambient"/>.
     /// </summary>
-    public ScopeResolutionStrategy ResolutionStrategy { get; set; } = ScopeResolutionStrategy.HttpContext;
+    public ScopeResolutionStrategy ResolutionStrategy { get; set; } = ScopeResolutionStrategy.Ambient;
 
     /// <summary>
     /// Custom scope resolver function
